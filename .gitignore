@@ -216,3 +216,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+# Assembly dumps from "python benchmarks/gemver_numba_bench.py <N> asm"
+asm/
