@@ -217,6 +217,7 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+Roofline_script_Claude_Code_hand-off.md
 
 # Assembly dumps from "python benchmarks/gemver_numba_bench.py <N> asm"
 asm/
