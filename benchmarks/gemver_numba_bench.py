@@ -1381,6 +1381,127 @@ def gemver_fused_panel_par_19(alpha, beta, A, u1, v1, u2, v2, w, x, y, z, pw=PAN
 
 
 # ---------------------------------------------------------
+# Baseline 20: full fusion by columns on column-major A (layout change)
+# - Per column j, all 4 stages fuse:
+#     - S1 updates column j
+#     - S2 for x[j] is a dot product down column j -> x[j] final at the end of the column
+#     - S3: x[j] += z[j]
+#     - S4's share of column j: w += alpha * x[j] * A[:, j] (needs only x[j])
+# - Row-major A (PolyBench): a column is strided -> slow. Column-major A
+#   (np.asfortranarray): A[:, j] is contiguous -> one streaming read + one streaming
+#   write of A = 2 DRAM passes (roof 24.3 GFLOP/s). S4 re-reads the column from L2.
+# - Same idea as Baseline 19 with a "panel" of one column, but the layout makes it stride-1.
+# - PolyBench's own Pluto variant (gemver.py) already fuses S1+S2 by columns, on row-major A.
+# - Layout change: only fair if the caller keeps A column-major. Reported separately;
+#   A is converted outside the timed call (the conversion itself is a strided transpose).
+# - Three versions:
+#     - 20_colmajor:     one column at a time
+#     - 20_colmajor_mk:  4 columns per step (u1, u2, y and w loaded once per 4 columns)
+#     - 20_colmajor_par: threads split the columns, private w per thread
+# ---------------------------------------------------------
+@njit(fastmath=True)
+def gemver_colmajor_20(alpha, beta, A, u1, v1, u2, v2, w, x, y, z):
+    n = A.shape[0]
+    for j in range(n):
+        b1 = v1[j]; b2 = v2[j]
+        s = 0.0
+        for i in range(n):
+            a = A[i, j] + u1[i] * b1 + u2[i] * b2
+            A[i, j] = a
+            s += a * y[i]
+        xj = x[j] + beta * s + z[j]
+        x[j] = xj
+        c = alpha * xj
+        for i in range(n):
+            w[i] += c * A[i, j]
+
+
+@njit(fastmath=True)
+def _colmajor_cols1(alpha, beta, A, u1, v1, u2, v2, wout, x, y, z, col_start, col_end):
+    # - Baseline 20's loop on columns [col_start, col_end); S4 adds into wout
+    n = A.shape[0]
+    for j in range(col_start, col_end):
+        b1 = v1[j]; b2 = v2[j]
+        s = 0.0
+        for i in range(n):
+            a = A[i, j] + u1[i] * b1 + u2[i] * b2
+            A[i, j] = a
+            s += a * y[i]
+        xj = x[j] + beta * s + z[j]
+        x[j] = xj
+        c = alpha * xj
+        for i in range(n):
+            wout[i] += c * A[i, j]
+
+
+@njit(fastmath=True)
+def _colmajor_cols4(alpha, beta, A, u1, v1, u2, v2, wout, x, y, z, col_start, col_end):
+    # - Unroll-and-jam by 4 columns on [col_start, col_end)
+    #     - sweep 1: S1 + 4 dot products (u1[i], u2[i], y[i] loaded once for 4 columns)
+    #     - sweep 2: wout += c0*A[:,j] + ... + c3*A[:,j+3] (wout loaded/stored once)
+    # - col_start is a run-time value (the 17b lesson: a constant start can hoist the
+    #   alias check and push LLVM to the scalar loop)
+    n = A.shape[0]
+    j = col_start
+    while j + 4 <= col_end:
+        b10 = v1[j]; b11 = v1[j + 1]; b12 = v1[j + 2]; b13 = v1[j + 3]
+        b20 = v2[j]; b21 = v2[j + 1]; b22 = v2[j + 2]; b23 = v2[j + 3]
+        s0 = 0.0; s1 = 0.0; s2 = 0.0; s3 = 0.0
+        for i in range(n):
+            p = u1[i]; q = u2[i]; yi = y[i]
+            e0 = A[i, j] + p * b10 + q * b20
+            e1 = A[i, j + 1] + p * b11 + q * b21
+            e2 = A[i, j + 2] + p * b12 + q * b22
+            e3 = A[i, j + 3] + p * b13 + q * b23
+            A[i, j] = e0
+            A[i, j + 1] = e1
+            A[i, j + 2] = e2
+            A[i, j + 3] = e3
+            s0 += e0 * yi
+            s1 += e1 * yi
+            s2 += e2 * yi
+            s3 += e3 * yi
+        x0 = x[j] + beta * s0 + z[j]
+        x1 = x[j + 1] + beta * s1 + z[j + 1]
+        x2 = x[j + 2] + beta * s2 + z[j + 2]
+        x3 = x[j + 3] + beta * s3 + z[j + 3]
+        x[j] = x0; x[j + 1] = x1; x[j + 2] = x2; x[j + 3] = x3
+        c0 = alpha * x0; c1 = alpha * x1; c2 = alpha * x2; c3 = alpha * x3
+        for i in range(n):
+            wout[i] += c0 * A[i, j] + c1 * A[i, j + 1] + c2 * A[i, j + 2] + c3 * A[i, j + 3]
+        j += 4
+    # leftover columns (fewer than 4)
+    _colmajor_cols1(alpha, beta, A, u1, v1, u2, v2, wout, x, y, z, j, col_end)
+
+
+@njit(fastmath=True)
+def gemver_colmajor_mk_20(alpha, beta, A, u1, v1, u2, v2, w, x, y, z, col_start):
+    # - col_start = 0, passed at run time (see _colmajor_cols4)
+    _colmajor_cols4(alpha, beta, A, u1, v1, u2, v2, w, x, y, z, col_start, A.shape[0])
+
+
+@njit(parallel=True, fastmath=True)
+def gemver_colmajor_par_20(alpha, beta, A, u1, v1, u2, v2, w, x, y, z):
+    # - Threads split the COLUMNS (contiguous blocks of column-major A)
+    #     - x[j]: each column belongs to one thread -> no race, no reduction
+    #     - w: every thread adds into all of w -> private w per thread, summed at the end
+    #       (same idea as Baseline 12's private partial x)
+    n = A.shape[0]
+    num_chunks = get_num_threads()
+    chunk = ((n + num_chunks - 1) // num_chunks + 3) // 4 * 4    # multiple of 4 columns
+    wp = np.zeros((num_chunks, n), dtype=A.dtype)
+    for t in prange(num_chunks):
+        col_start = min(t * chunk, n)
+        col_end = min(col_start + chunk, n)
+        _colmajor_cols4(alpha, beta, A, u1, v1, u2, v2, wp[t], x, y, z, col_start, col_end)
+    for i in prange(n):
+        s = w[i]
+        for t in range(num_chunks):
+            s += wp[t, i]
+        w[i] = s
+
+
+# ---------------------------------------------------------
 # Memory Bandwidth Reference (not a GEMVER baseline)
 # - Measures how fast this machine can stream data from DRAM.
 # - Kernel a = a + s*b: reads a, reads b, writes a (3 x 8 bytes per element).
@@ -1444,6 +1565,9 @@ def measure_bandwidth(reps=10):
 #   of A after S1+S2 is done, exactly like S4 in 17 -> 3.
 # - n, pw: only used for 19 (pw=None -> default_panel_width(n)).
 def gemver_passes_over_A(name, n=None, pw=None):
+    # - Column-major full fusion (20): read A once + write A once = 2
+    if name.startswith("20_"):
+        return 2
     if name.startswith("19_"):
         if n is not None and (default_panel_width(n) if pw is None else pw) >= n:
             return 3
@@ -1559,7 +1683,10 @@ def check_and_time_warm(fn, inputs, expected, extra=(), single=False, min_time=0
     # - single: time one call only (pure Python is too slow to repeat).
     # - Returns (median seconds, correct).
     A0, u1, v1, u2, v2, w0, x0, y, z = inputs
-    A, x, w = A0.copy(), x0.copy(), w0.copy()
+    # - order="K" keeps A's layout: ndarray.copy() defaults to C order and would silently
+    #   turn Baseline 20's column-major A back into row-major (still correct, wrong speed)
+    A, x, w = A0.copy(order="K"), x0.copy(), w0.copy()
+    assert A.flags.f_contiguous or not A0.flags.f_contiguous, "copy lost the column-major layout"
     fn(ALPHA, BETA, A, u1, v1, u2, v2, w, x, y, z, *extra)
     correct = all(np.allclose(got, want, rtol=1e-5, atol=1e-5)
                   for got, want in zip((A, x, w), expected))
@@ -1595,11 +1722,20 @@ def run_benchmark(vector_size=DEFAULT_N, blas_mt=False, pw=None):
 
     total_flops = gemver_flop_count(vector_size)
 
-    def measure(fn, extra=(), single=False):
+    # Baseline 20 runs on a column-major copy of A, made once, outside the timed calls
+    inputs_f = None
+
+    def measure(fn, extra=(), single=False, colmajor=False):
         # - Warm timing (check_and_time_warm above): the first call compiles and is
         #   checked against NumPy; the median of the repeated calls is reported.
         # - extra: arguments after z (17b's start row, Baseline 19's panel width).
-        elapsed, is_correct = check_and_time_warm(fn, inputs, expected, extra, single=single)
+        # - colmajor: use the column-major inputs (Baseline 20); same values, so the
+        #   NumPy check is unchanged.
+        nonlocal inputs_f
+        if colmajor and inputs_f is None:
+            inputs_f = (np.asfortranarray(inputs[0]),) + tuple(inputs[1:])
+        elapsed, is_correct = check_and_time_warm(fn, inputs_f if colmajor else inputs, expected,
+                                                  extra, single=single)
         gflops = (total_flops / elapsed) / 1e9
         return gflops, elapsed, is_correct
 
@@ -1639,6 +1775,10 @@ def run_benchmark(vector_size=DEFAULT_N, blas_mt=False, pw=None):
         ("19_fused_panel", gemver_fused_panel_19, (pw,)),
         ("19_fused_panel_mk", gemver_fused_panel_mk_19, (pw,)),
         ("19_fused_panel_par", gemver_fused_panel_par_19, (pw,)),
+        # 20: column-major A (layout change, converted outside the timed call)
+        ("20_colmajor", gemver_colmajor_20),
+        ("20_colmajor_mk", gemver_colmajor_mk_20, (0,)),
+        ("20_colmajor_par", gemver_colmajor_par_20),
     ]
 
     # blas_mt mode: small table, and the BLAS row is renamed to show its threads
@@ -1647,7 +1787,8 @@ def run_benchmark(vector_size=DEFAULT_N, blas_mt=False, pw=None):
                      for entry in functions if entry[0] in BLAS_MT_ROWS]
 
     for name, fn, *extra in functions:
-        gflops, elapsed, is_correct = measure(fn, tuple(extra[0]) if extra else ())
+        gflops, elapsed, is_correct = measure(fn, tuple(extra[0]) if extra else (),
+                                              colmajor=name.startswith("20_"))
         results.append((name, gflops, elapsed, is_correct))
 
     return results
@@ -1687,10 +1828,13 @@ def run_thread_sweep(vector_size=DEFAULT_N, pw=None):
     max_threads = get_num_threads()
     thread_counts = [t for t in THREAD_COUNTS if t <= max_threads]
 
-    def measure(fn, extra=()):
+    # Baseline 20 runs on a column-major copy of A (made once, not timed)
+    inputs_f = (np.asfortranarray(inputs[0]),) + tuple(inputs[1:])
+
+    def measure(fn, extra=(), colmajor=False):
         # - Warm timing, as in the main table (check_and_time_warm). The first
         #   call also compiles and starts the thread pool, so it is not timed.
-        elapsed, is_correct = check_and_time_warm(fn, inputs, expected, extra)
+        elapsed, is_correct = check_and_time_warm(fn, inputs_f if colmajor else inputs, expected, extra)
         gflops = (total_flops / elapsed) / 1e9
         return gflops, elapsed, is_correct
 
@@ -1703,6 +1847,7 @@ def run_thread_sweep(vector_size=DEFAULT_N, pw=None):
         ("12_fused_parallel", gemver_fused_parallel_12),
         ("17_fused_unroll_jam_par", gemver_fused_unroll_jam_parallel_17),
         ("19_fused_panel_par", gemver_fused_panel_par_19, (pw,)),
+        ("20_colmajor_par", gemver_colmajor_par_20),
     ]
 
     results = []
@@ -1710,7 +1855,8 @@ def run_thread_sweep(vector_size=DEFAULT_N, pw=None):
         rows = []
         for t in thread_counts:
             set_num_threads(t)
-            gflops, elapsed, is_correct = measure(fn, tuple(extra[0]) if extra else ())
+            gflops, elapsed, is_correct = measure(fn, tuple(extra[0]) if extra else (),
+                                                  colmajor=name.startswith("20_"))
             rows.append((t, gflops, elapsed, is_correct))
         results.append((name, rows))
 
@@ -1790,8 +1936,8 @@ def report_thread_sweep(vector_size, pw=None, image_path=None):
     print(f"CSV written to {csv_path}")
 
     # Plotting Output: throughput (left) and self-relative speedup (right)
-    colors = ["#2a78d6", "#eb6834", "#1baf7a", "#8e5cd9", "#d6336c"]
-    markers = ["o", "s", "^", "D", "v"]
+    colors = ["#2a78d6", "#eb6834", "#1baf7a", "#8e5cd9", "#d6336c", "#b8860b"]
+    markers = ["o", "s", "^", "D", "v", "P"]
     muted = "#898781"
 
     fig, (ax_gflops, ax_speedup) = plt.subplots(1, 2, figsize=(16, 6))
@@ -2198,6 +2344,9 @@ SCALE_ROWS = (
     ("18_blas", gemver_blas_18),
     ("19_fused_panel_mk", gemver_fused_panel_mk_19),
     ("19_fused_panel_par", gemver_fused_panel_par_19),
+    # 20: column-major A (converted once per N, outside the timed calls)
+    ("20_colmajor_mk", gemver_colmajor_mk_20),
+    ("20_colmajor_par", gemver_colmajor_par_20),
 )
 L2_BYTES = 512 * 1024           # one core's L2
 
@@ -2213,6 +2362,8 @@ SCALE_STYLE = {
     "18_blas": ("#008300", "P", "18: BLAS (dgemm + 2 dgemv)"),
     "19_fused_panel_mk": ("#6250d6", "X", "19_mk: column panels + micro-kernel"),
     "19_fused_panel_par": ("#e34948", "h", "19_par: column panels, parallel"),
+    "20_colmajor_mk": ("#0f7d8c", "*", "20_mk: column-major, by columns"),
+    "20_colmajor_par": ("#8a5a00", "d", "20_par: column-major, parallel"),
 }
 SCALE_CONTEXT = {
     "1_numba_naive": (":", "1: naive Numba"),
@@ -2261,12 +2412,14 @@ def run_scale(sizes):
     for n in sizes:
         # - RAM check: A, the reference A, the working copy and NumPy's 3 temporaries
         #   (Baseline 10) are each 8 N^2 bytes; 7 of them leaves some room.
-        need, free = 7 * 8.0 * n * n, free_ram_bytes()
+        #   + 1 for Baseline 20's column-major copy of A.
+        need, free = 8 * 8.0 * n * n, free_ram_bytes()
         if free is not None and need > free:
             print(f"N={n:5d}: skipped, needs about {need / 1e9:.1f} GB of RAM ({free / 1e9:.1f} GB free)")
             continue
         inputs = initialize_gemver(n)
         expected = gemver_numpy_reference(ALPHA, BETA, *inputs)
+        inputs_f = (np.asfortranarray(inputs[0]),) + tuple(inputs[1:])     # Baseline 20
         flops = gemver_flop_count(n)
         pw = default_panel_width(n)
         start = time.perf_counter()
@@ -2275,15 +2428,17 @@ def run_scale(sizes):
             python = name == "0_python_naive"
             if python and n > SCALE_PYTHON_MAX_N:
                 continue
-            # arguments after z: 17b's start row, Baseline 19's panel width
-            extra = (0,) if name.startswith("17b_") else (pw,) if name.startswith("19_") else ()
-            elapsed, correct = check_and_time_warm(fn, inputs, expected, extra, single=python)
+            # arguments after z: 17b's / 20_mk's start index, Baseline 19's panel width
+            extra = ((0,) if name.startswith(("17b_", "20_colmajor_mk")) else
+                     (pw,) if name.startswith("19_") else ())
+            elapsed, correct = check_and_time_warm(fn, inputs_f if name.startswith("20_") else inputs,
+                                                   expected, extra, single=python)
             rows.append({"n": n, "name": name, "gflops": flops / elapsed / 1e9, "time_s": elapsed,
                          "passes": gemver_passes_over_A(name, n, pw), "pw": pw if name.startswith("19_") else "",
                          "correct": correct})
             count += 1
-        del inputs, expected
-        note = "" if n <= SCALE_PYTHON_MAX_N else "  (Baseline 0 skipped: pure Python, too slow)"
+        del inputs, inputs_f, expected
+        note ="" if n <= SCALE_PYTHON_MAX_N else "  (Baseline 0 skipped: pure Python, too slow)"
         print(f"N={n:5d}  A = {8.0 * n * n / 1e6:6.1f} MB ({cache_level(n):>4})  PW = {pw:4d}  "
               f"{count:2d} kernels in {time.perf_counter() - start:5.1f} s{note}", flush=True)
         ran.append(n)
@@ -3588,6 +3743,8 @@ ASM_KERNELS = [
     ("17_fused_unroll_jam", gemver_fused_unroll_jam_17, (_fused_rows_4, _matvec_rows_4)),
     ("19_fused_panel", gemver_fused_panel_19, (_panel_s12_rows1, _panel_s4_rows1)),
     ("19_fused_panel_mk", gemver_fused_panel_mk_19, (_panel_s12_rows4, _panel_s4_rows4)),
+    ("20_colmajor", gemver_colmajor_20),
+    ("20_colmajor_mk", gemver_colmajor_mk_20, (_colmajor_cols4, _colmajor_cols1)),
 ]
 
 def report_asm(vector_size):
@@ -3597,7 +3754,10 @@ def report_asm(vector_size):
     print(f"\n{'Kernel':<24} | {'vector FMA (ymm)':>16} | {'scalar add/FMA':>14} | {'instructions':>12}")
     print("-" * 76)
     for name, fn, *helpers in ASM_KERNELS:
-        fn(ALPHA, BETA, A.copy(), u1, v1, u2, v2, w.copy(), x.copy(), y, z)  # compile
+        # - Baseline 20 is compiled for column-major A (its real layout); 20_mk gets col_start 0
+        Ain = np.asfortranarray(A) if name.startswith("20_") else A.copy()
+        extra = (0,) if name == "20_colmajor_mk" else ()
+        fn(ALPHA, BETA, Ain, u1, v1, u2, v2, w.copy(), x.copy(), y, z, *extra)  # compile
         asm = "\n".join(fn.inspect_asm().values())
         for helper in (helpers[0] if helpers else ()):
             asm += "\n".join(helper.inspect_asm().values())
