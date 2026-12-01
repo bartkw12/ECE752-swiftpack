@@ -230,3 +230,9 @@ asm/
 
 # Output of demos/roofline.py
 demos/roofline_output/
+
+# files to be removed
+benchmarks/gemver_p1_l3.py
+benchmarks/gemver_p2_colmajor.py
+benchmarks/gemver_p4_colwalk.py
+benchmarks/gemver_v2_figures.py
