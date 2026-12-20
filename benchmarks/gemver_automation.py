@@ -1,0 +1,711 @@
+# GEMVER automation with swiftpack
+# Bart Kowal - 400089782
+#
+# Part 2 of the GEMVER report: what the swiftpack compiler does with GEMVER.
+# - Input: the plain PolyBench loop nest (same loops as Baseline 1), written once below.
+# - Modes (same CLI style as gemver_numba_bench.py: N, then a mode word):
+#     passes  each provided pass alone + the default scheduler: legality, correctness, time
+#     search  every combination of the provided passes (252 schedules), best correct one
+#     graphs  report figures: upstream DDG, our stage-level dependence graph, CFG
+#     ir      LLVM IR vs assembly for the S4 loop, with and without fastmath
+# - Not named *_bench.py: demos/run_roofline.py runs every benchmarks/*_bench.py.
+#
+# How a schedule is run
+# - The parent does all AST work. Steps run in the same loop as upstream's
+#   TransformationPipeline.execute (and the result is cross-checked against it), plus an
+#   ast.dump comparison: a step that changed nothing is logged "APPLIED (no change)".
+# - Programs with the same source text are run once.
+# - A child process gets only the source text and the njit flags:
+#     1. correctness with NUMBA_BOUNDSCHECK=1 at N = 129, 512 and the timing N
+#        (an out-of-bounds access raises instead of corrupting the heap);
+#     2. a second child, without bounds checking, times PASS programs with
+#        check_and_time_warm (warm timing, same as the main table). Timing runs one at a time.
+# - Outcomes: PASS, WRONG (NumPy check fails), OOB (exception under bounds checking:
+#   IndexError in serial code, SystemError inside a prange), CRASH (killed by a signal),
+#   COMPILE-ERROR (e.g. a prange with step 4), TIMEOUT.
+# - Timings on the laptop are only indicative; report numbers come from the 5900X.
+
+import os
+import sys
+
+# - Agg before anything imports pyplot (swiftpack.ddg and the bench file both do)
+import matplotlib
+matplotlib.use("Agg")
+
+# - The bench file must load BEFORE numpy/scipy: it pins the BLAS libraries to 1 thread
+#   through environment variables that are only read when NumPy loads.
+import gemver_numba_bench as bench
+
+import ast
+import contextlib
+import csv
+import io
+import itertools
+import json
+import platform
+import re
+import subprocess
+import textwrap
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+from numba import njit, prange
+
+from swiftpack import LocalValueNumbering, LoopExchange, LoopParallelism, LoopTiling, LoopUnrolling
+from swiftpack.scheduler import AutoTileAndParallelizeScheduler
+from swiftpack.smart import FixedScheduler, OnNest, transform
+
+ALPHA, BETA = bench.ALPHA, bench.BETA
+CHECK_NS = (129, 512)                               # odd N exercises remainders
+UPSTREAM_FLAGS = {"parallel": True, "fastmath": True}   # @swiftpack's default njit flags
+RESULTS_DIR = "results"
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+IMAGES_DIR = os.path.join(REPO_DIR, "doc", "benchmarks", "gemver_images")
+
+# PolyBench GEMVER, loop order ij ij ij (Baseline 1's loops). The automation starts from this.
+GEMVER_SRC = '''
+def gemver(alpha, beta, A, u1, v1, u2, v2, w, x, y, z):
+    n = A.shape[0]
+    for i in range(n):
+        for j in range(n):
+            A[i, j] = A[i, j] + u1[i] * v1[j] + u2[i] * v2[j]
+    for i in range(n):
+        for j in range(n):
+            x[i] = x[i] + beta * A[j, i] * y[j]
+    for i in range(n):
+        x[i] = x[i] + z[i]
+    for i in range(n):
+        for j in range(n):
+            w[i] = w[i] + alpha * A[i, j] * x[j]
+'''
+
+STAGES = ("S1: A = A + u1 v1^T + u2 v2^T", "S2: x = x + beta A^T y", "S3: x = x + z",
+          "S4: w = w + alpha A x")
+
+
+def cpu_name():
+    try:
+        with open("/proc/cpuinfo") as fh:
+            for line in fh:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor() or platform.machine()
+
+
+# ---------------------------------------------------------
+# Running a schedule (parent side: AST only)
+# ---------------------------------------------------------
+def _fmt_args(kwargs):
+    parts = []
+    for key, value in kwargs.items():
+        if key == "directive":
+            continue
+        parts.append(",".join(map(str, value)) if isinstance(value, tuple) else str(value))
+    return ", ".join(parts)
+
+
+def step_label(cls, kwargs):
+    # - e.g. "LoopExchange(i,j)", "LoopTiling(i, 32)", "LoopExchange[nest 1](i,j)"
+    if cls is OnNest:
+        rest = {k: v for k, v in kwargs.items() if k not in ("pass_cls", "nest")}
+        return f"{kwargs['pass_cls'].__name__}[nest {kwargs['nest']}]({_fmt_args(rest)})"
+    return f"{cls.__name__}({_fmt_args(kwargs)})"
+
+
+def run_plan(plan, src=GEMVER_SRC):
+    # - Upstream's pipeline loop, one step at a time: (tree, [(label, status), ...])
+    tree = ast.parse(textwrap.dedent(src))
+    steps = []
+    with contextlib.redirect_stdout(io.StringIO()):       # LoopParallelism prints every DDG edge
+        for cls, kwargs in plan:
+            t = cls()
+            if not t.check_legality(tree, **kwargs):
+                steps.append((step_label(cls, kwargs), "ILLEGAL"))
+                continue
+            before = ast.dump(tree)
+            tree = t.apply(tree, **kwargs)
+            steps.append((step_label(cls, kwargs), "APPLIED" if ast.dump(tree) != before
+                          else "APPLIED (no change)"))
+    ast.fix_missing_locations(tree)
+    # - Same result as upstream's TransformationPipeline (guards against drifting from it)
+    ref_tree, _ = transform(src, FixedScheduler(plan))
+    assert ast.unparse(ref_tree) == ast.unparse(tree), "step loop differs from TransformationPipeline"
+    return tree, steps
+
+
+def _loop_text(loop):
+    # - "ij" for a perfect nest; "i[4xj]" when an unrolled body holds 4 copies of the j loop
+    par = isinstance(loop.iter, ast.Call) and getattr(loop.iter.func, "id", "") == "prange"
+    text = loop.target.id + ("*" if par else "")
+    inner = [s for s in loop.body if isinstance(s, ast.For)]
+    if len(loop.body) == 1 and inner:
+        return text + _loop_text(inner[0])
+    if len(inner) > 1:
+        parts = [_loop_text(s) for s in inner]
+        same = all(p == parts[0] for p in parts)
+        return text + (f"[{len(parts)}x{parts[0]}]" if same else "[" + ",".join(parts) + "]")
+    return text
+
+
+def loop_orders(tree):
+    # - e.g. "ij ji i ij"; a prange loop is marked with "*" (i* = parallel i)
+    from swiftpack.smart import function_def, top_level_nests
+    return " ".join(_loop_text(nest) for nest in top_level_nests(function_def(tree)))
+
+
+def steps_text(steps):
+    short = {"APPLIED": "ok", "APPLIED (no change)": "no change", "ILLEGAL": "ILLEGAL"}
+    return "; ".join(f"{label} {short[status]}" for label, status in steps) or "(none)"
+
+
+# ---------------------------------------------------------
+# Child processes: correctness (bounds checked) and timing
+# ---------------------------------------------------------
+def run_child(job, boundscheck, threads=None, timeout=900):
+    # - Returns {"checks": {n: (status, detail)}, "time_s": ..., "status": ...}
+    env = dict(os.environ)
+    env.pop("NUMBA_BOUNDSCHECK", None)
+    if boundscheck:
+        env["NUMBA_BOUNDSCHECK"] = "1"
+    if threads:
+        env["NUMBA_NUM_THREADS"] = str(threads)
+    cmd = [sys.executable, os.path.abspath(__file__), "--child"]   # list: the path has spaces
+    try:
+        p = subprocess.run(cmd, input=json.dumps(job), capture_output=True, text=True, env=env,
+                           timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {"checks": {}, "status": "TIMEOUT", "detail": f"over {timeout} s"}
+    out = {"checks": {}, "status": None, "detail": ""}
+    for line in p.stdout.splitlines():
+        if line.startswith("{"):
+            msg = json.loads(line)
+            if "n" in msg:
+                out["checks"][msg["n"]] = (msg["status"], msg.get("detail", ""))
+            else:
+                out.update(msg)
+    if p.returncode != 0:
+        err = (p.stderr.strip().splitlines() or [""])[-1]
+        out["status"] = "CRASH"
+        out["detail"] = (f"signal {-p.returncode}" if p.returncode < 0 else f"exit {p.returncode}") + \
+                        (f": {err[:120]}" if err else "")
+    return out
+
+
+def child_main():
+    # - Child side. stdin: {"source", "flags", "check": [N...], "time_n": N or null}
+    from numba.core.errors import NumbaError
+    job = json.loads(sys.stdin.read())
+    tree = ast.parse(job["source"])
+    scope, local = {"np": np, "prange": prange}, {}
+    exec(compile(tree, "<gemver_automation>", "exec"), scope, local)
+    fn = njit(**job["flags"])(local[tree.body[0].name])
+
+    def emit(**msg):
+        print(json.dumps(msg), flush=True)
+
+    broken = None
+    for n in job.get("check", []):
+        if broken:
+            emit(n=n, status="COMPILE-ERROR", detail=broken)
+            continue
+        inputs = bench.initialize_gemver(n)
+        expected = bench.gemver_numpy_reference(ALPHA, BETA, *inputs)
+        A0, u1, v1, u2, v2, w0, x0, y, z = inputs
+        A, x, w = A0.copy(), x0.copy(), w0.copy()
+        try:
+            fn(ALPHA, BETA, A, u1, v1, u2, v2, w, x, y, z)
+        except NumbaError as e:
+            broken = str(e).strip().splitlines()[-1][:160] if str(e).strip() else type(e).__name__
+            emit(n=n, status="COMPILE-ERROR", detail=broken)
+            continue
+        except Exception as e:                 # IndexError (serial) / SystemError (prange)
+            emit(n=n, status="OOB", detail=f"{type(e).__name__}: {str(e).splitlines()[0][:100] if str(e) else ''}")
+            continue
+        ok = all(np.allclose(g, e, rtol=1e-5, atol=1e-5) for g, e in zip((A, x, w), expected))
+        emit(n=n, status="PASS" if ok else "WRONG")
+    n = job.get("time_n")
+    if n:
+        inputs = bench.initialize_gemver(n)
+        expected = bench.gemver_numpy_reference(ALPHA, BETA, *inputs)
+        elapsed, correct = bench.check_and_time_warm(fn, inputs, expected)
+        emit(time_s=elapsed, correct=bool(correct))
+
+
+SEVERITY = ("CRASH", "TIMEOUT", "COMPILE-ERROR", "OOB", "WRONG", "PASS")
+
+
+def overall(checks, ns):
+    # - The worst outcome over the checked sizes (missing = the child died before it)
+    found = [checks.get(n, ("CRASH", ""))[0] for n in ns]
+    return min(found, key=SEVERITY.index)
+
+
+class Runner:
+    """Checks and times programs; each distinct source text runs once."""
+
+    def __init__(self, n_time, jobs):
+        self.n_time, self.jobs = n_time, jobs
+        self.ns = sorted(set(CHECK_NS) | {n_time})
+        self.results = {}           # (source, flags) -> dict
+
+    def check_all(self, programs):
+        # - programs: [(source, flags)]; bounds-checked children in parallel (2 threads each)
+        todo = [p for p in dict.fromkeys(programs) if p not in self.results]
+
+        def one(p):
+            src, flags = p
+            r = run_child({"source": src, "flags": dict(flags), "check": self.ns}, boundscheck=True, threads=2)
+            if r.get("status") in ("CRASH", "TIMEOUT"):
+                for n in self.ns:
+                    r["checks"].setdefault(n, (r["status"], r.get("detail", "")))
+            return p, r
+        done = 0
+        with ThreadPoolExecutor(max_workers=self.jobs) as pool:
+            for p, r in pool.map(one, todo):
+                self.results[p] = {"checks": r["checks"], "time_s": None}
+                done += 1
+                print(f"  checked {done}/{len(todo)}: {overall(r['checks'], self.ns)}", end="\r", flush=True)
+        if todo:
+            print()
+
+    def time_all(self, programs, require_all=False):
+        # - One timing child at a time (no other load), only if PASS at the timing N
+        # - require_all: only if PASS at every N (search mode ranks only those)
+        def ok(p):
+            if require_all:
+                return overall(self.results[p]["checks"], self.ns) == "PASS"
+            return self.results[p]["checks"].get(self.n_time, ("",))[0] == "PASS"
+        todo = [p for p in dict.fromkeys(programs) if ok(p) and self.results[p]["time_s"] is None]
+        for k, (src, flags) in enumerate(todo, 1):
+            r = run_child({"source": src, "flags": dict(flags), "time_n": self.n_time}, boundscheck=False)
+            if r.get("time_s") is not None and r.get("correct"):
+                self.results[(src, flags)]["time_s"] = r["time_s"]
+            print(f"  timed {k}/{len(todo)}", end="\r", flush=True)
+        if todo:
+            print()
+
+    def gflops(self, p):
+        t = self.results[p]["time_s"]
+        return bench.gemver_flop_count(self.n_time) / t / 1e9 if t else None
+
+
+def flags_key(flags):
+    return tuple(sorted(flags.items()))
+
+
+def time_reference(n, rows=(("1_numba_naive", bench.gemver_numba_1), ("3_fastmath_ij_ji_ij", bench.gemver_opt_flags_3))):
+    # - Hand-written baselines timed in the parent, same session, for context
+    inputs = bench.initialize_gemver(n)
+    expected = bench.gemver_numpy_reference(ALPHA, BETA, *inputs)
+    out = []
+    for name, fn in rows:
+        t, ok = bench.check_and_time_warm(fn, inputs, expected)
+        out.append((name, bench.gemver_flop_count(n) / t / 1e9, t, ok))
+    return out
+
+
+def fmt_num(v, spec):
+    return "-" if v is None else format(v, spec)
+
+
+def write_outputs(stem, md_text, header, rows):
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    with open(stem + ".md", "w", encoding="utf-8") as fh:
+        fh.write(md_text + "\n")
+    with open(stem + ".csv", "w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(header)
+        writer.writerows(rows)
+    print(f"\nMarkdown written to {stem}.md, CSV to {stem}.csv")
+
+
+def banner(title, n):
+    print(f"\n{title} (N = {n})")
+    print(f"CPU: {cpu_name()} (laptop timings are only indicative)")
+    print(f"Correctness: NUMBA_BOUNDSCHECK=1, N = {', '.join(map(str, sorted(set(CHECK_NS) | {n})))}; "
+          f"njit flags for upstream passes: {UPSTREAM_FLAGS} (@swiftpack's default)\n")
+
+
+# ---------------------------------------------------------
+# Mode "passes": each provided pass alone, plus the default scheduler
+# ---------------------------------------------------------
+def provided_pass_plans():
+    return [
+        ("none (PolyBench loops)", []),
+        ("LocalValueNumbering", [(LocalValueNumbering, {"directive": "lvn"})]),
+        ("LoopExchange (i, j)", [(LoopExchange, {"target_loops": ("i", "j")})]),
+        ("LoopTiling i by 32", [(LoopTiling, {"target_loop": "i", "tile_size": 32})]),
+        ("LoopTiling j by 32", [(LoopTiling, {"target_loop": "j", "tile_size": 32})]),
+        ("LoopParallelism i", [(LoopParallelism, {"loop_var": "i"})]),
+        ("LoopParallelism j", [(LoopParallelism, {"loop_var": "j"})]),
+        ("LoopUnrolling i by 4", [(LoopUnrolling, {"loop_var": "i", "factor": 4})]),
+        ("LoopUnrolling j by 4", [(LoopUnrolling, {"loop_var": "j", "factor": 4})]),
+        ("Default scheduler", AutoTileAndParallelizeScheduler().schedule(None)),
+    ]
+
+
+def report_passes(n, jobs):
+    banner("GEMVER through the provided swiftpack passes", n)
+    flags = flags_key(UPSTREAM_FLAGS)
+    entries = []
+    for name, plan in provided_pass_plans():
+        tree, steps = run_plan(plan)
+        entries.append((name, steps, loop_orders(tree), (ast.unparse(tree), flags)))
+    runner = Runner(n, jobs)
+    runner.check_all([e[3] for e in entries])
+    runner.time_all([e[3] for e in entries])
+    refs = time_reference(n)
+
+    head = ("Schedule", "Steps", "Loop orders", "N=129", "N=512", f"GFLOP/s (N={n})", "Time (ms)")
+    md = ["| " + " | ".join(head) + " |", "| " + " | ".join([":---"] * len(head)) + " |"]
+    csv_rows = []
+    for name, steps, orders, prog in entries:
+        checks = runner.results[prog]["checks"]
+        cell = lambda k: checks.get(k, ("-", ""))[0]
+        t = runner.results[prog]["time_s"]
+        g = runner.gflops(prog)
+        md.append(f"| {name} | {steps_text(steps)} | `{orders}` | {cell(129)} | {cell(512)} | "
+                  f"{fmt_num(g, '.2f')} | {fmt_num(t and t * 1e3, '.3f')} |")
+        csv_rows.append((n, name, steps_text(steps), orders, cell(129), cell(512), cell(n),
+                         "" if g is None else g, "" if t is None else t,
+                         " / ".join(f"{k}: {v[1]}" for k, v in checks.items() if v[1])))
+    for name, g, t, ok in refs:
+        md.append(f"| *{name} (hand-written, reference)* | - | - | - | - | {g:.2f} | {t * 1e3:.3f} |")
+    details = [(name, k, v[1]) for name, _, _, prog in entries
+               for k, v in runner.results[prog]["checks"].items() if v[1]]
+    if details:
+        md += ["", "Details:", ""] + [f"- {name}, N={k}: {d}" for name, k, d in details]
+    # - The legend goes into the .md too, so the table reads on its own
+    md += ["", "Loop orders: one entry per top-level nest (S1 S2 S3 S4); * = prange loop; "
+           "i[4xj] = an i loop whose body holds 4 copies of the j loop.",
+           f"GFLOP/s only where the bounds-checked run at N={n} passed."]
+    md_text = "\n".join(md)
+    print(md_text)
+    write_outputs(os.path.join(RESULTS_DIR, f"automation_passes_N{n}"), md_text,
+                  ("n", "schedule", "steps", "loop_orders", "n129", "n512", "n_time", "gflops", "time_s", "details"),
+                  csv_rows)
+
+
+# ---------------------------------------------------------
+# Mode "search": every combination of the provided passes
+# ---------------------------------------------------------
+SEARCH_EXCHANGE = (None, ("i", "j"))
+SEARCH_TILE = (None,) + tuple((v, s) for v in "ij" for s in (16, 32, 64))   # "none" has no size
+SEARCH_UNROLL = (None, ("i", 4), ("j", 4))
+SEARCH_PARALLEL = (None, "i", "j")
+SEARCH_LVN = (False, True)
+
+
+def search_space():
+    # - 2 x 7 x 3 x 3 x 2 = 252 schedules; fixed order: LVN, exchange, tile, unroll, parallel
+    for lvn, ex, tile, unroll, par in itertools.product(SEARCH_LVN, SEARCH_EXCHANGE, SEARCH_TILE,
+                                                        SEARCH_UNROLL, SEARCH_PARALLEL):
+        plan = []
+        if lvn:
+            plan.append((LocalValueNumbering, {"directive": "lvn"}))
+        if ex:
+            plan.append((LoopExchange, {"target_loops": ex}))
+        if tile:
+            plan.append((LoopTiling, {"target_loop": tile[0], "tile_size": tile[1]}))
+        if unroll:
+            plan.append((LoopUnrolling, {"loop_var": unroll[0], "factor": unroll[1]}))
+        if par:
+            plan.append((LoopParallelism, {"loop_var": par}))
+        name = ", ".join(filter(None, ["LVN" if lvn else "", f"exchange {','.join(ex)}" if ex else "",
+                                       f"tile {tile[0]}/{tile[1]}" if tile else "",
+                                       f"unroll {unroll[0]}x{unroll[1]}" if unroll else "",
+                                       f"parallel {par}" if par else ""])) or "nothing"
+        yield name, plan
+
+
+def report_search(n, jobs):
+    banner("Combinatorial search over the provided swiftpack passes", n)
+    flags = flags_key(UPSTREAM_FLAGS)
+    start = time.perf_counter()
+    entries = []
+    for name, plan in search_space():
+        tree, steps = run_plan(plan)
+        entries.append((name, steps, loop_orders(tree), (ast.unparse(tree), flags)))
+    programs = list(dict.fromkeys(e[3] for e in entries))
+    print(f"{len(entries)} schedules -> {len(programs)} distinct programs (AST work: "
+          f"{time.perf_counter() - start:.1f} s). Checking with {jobs} parallel children...")
+    runner = Runner(n, jobs)
+    runner.check_all(programs)
+    print("Timing the programs that pass at every N, one at a time...")
+    runner.time_all(programs, require_all=True)
+    refs = time_reference(n)
+
+    status_of = {p: overall(runner.results[p]["checks"], runner.ns) for p in programs}
+    illegal = [e for e in entries if any(s == "ILLEGAL" for _, s in e[1])]
+    noop = [e for e in entries if any(s == "APPLIED (no change)" for _, s in e[1])]
+    step_stats = Counter()
+    for _, steps, _, _ in entries:
+        for label, s in steps:
+            step_stats[(label.split("(")[0], s)] += 1
+
+    lines = [f"Search space: exchange x {len(SEARCH_EXCHANGE)}, tile x {len(SEARCH_TILE)}, "
+             f"unroll x {len(SEARCH_UNROLL)}, parallel x {len(SEARCH_PARALLEL)}, LVN x {len(SEARCH_LVN)} "
+             f"= {len(entries)} schedules -> {len(programs)} distinct programs.", "",
+             f"- Schedules with at least one ILLEGAL step: {len(illegal)}",
+             f"- Schedules with a step that changed nothing: {len(noop)}", "",
+             "| Outcome | Schedules | Programs |", "| :--- | :--- | :--- |"]
+    by_sched = Counter(status_of[e[3]] for e in entries)
+    by_prog = Counter(status_of.values())
+    for s in reversed(SEVERITY):
+        if by_sched[s] or by_prog[s]:
+            lines.append(f"| {s} | {by_sched[s]} | {by_prog[s]} |")
+    lines += ["", "| Pass | APPLIED | no change | ILLEGAL |", "| :--- | :--- | :--- | :--- |"]
+    for pname in ("LocalValueNumbering", "LoopExchange", "LoopTiling", "LoopUnrolling", "LoopParallelism"):
+        lines.append(f"| {pname} | {step_stats[(pname, 'APPLIED')]} | {step_stats[(pname, 'APPLIED (no change)')]} "
+                     f"| {step_stats[(pname, 'ILLEGAL')]} |")
+
+    # - Rank only programs that pass at every N: an unrolled program can pass at N=512 and still be OOB at N=129
+    ranked = sorted((p for p in programs if status_of[p] == "PASS" and runner.gflops(p)),
+                    key=runner.gflops, reverse=True)
+    lines += ["", f"Fastest correct programs at N={n} (PASS at every N; each with its first schedule):", "",
+              f"| # | GFLOP/s | Time (ms) | Loop orders | Schedules | First schedule |",
+              "| :--- | :--- | :--- | :--- | :--- | :--- |"]
+    for k, p in enumerate(ranked[:10], 1):
+        own = [e for e in entries if e[3] == p]
+        lines.append(f"| {k} | {runner.gflops(p):.2f} | {runner.results[p]['time_s'] * 1e3:.3f} | `{own[0][2]}` | "
+                     f"{len(own)} | {own[0][0]} |")
+    for name, g, t, ok in refs:
+        lines.append(f"| ref | {g:.2f} | {t * 1e3:.3f} | | | *{name} (hand-written)* |")
+    if ranked:
+        best = ranked[0]
+        first = next(e for e in entries if e[3] == best)
+        lines += ["", f"Best `@swiftpack` with the provided passes: **{runner.gflops(best):.2f} GFLOP/s**, "
+                      f"schedule \"{first[0]}\" ({steps_text(first[1])})."]
+    md_text = "\n".join(lines)
+    print("\n" + md_text)
+    print(f"\nSearch took {time.perf_counter() - start:.0f} s.")
+    csv_rows = []
+    for name, steps, orders, p in entries:
+        g = runner.gflops(p)
+        csv_rows.append((n, name, steps_text(steps), orders, programs.index(p), status_of[p],
+                         "" if g is None else g, "" if runner.results[p]["time_s"] is None else runner.results[p]["time_s"]))
+    write_outputs(os.path.join(RESULTS_DIR, f"automation_search_N{n}"), md_text,
+                  ("n", "schedule", "steps", "loop_orders", "program", "outcome", "gflops", "time_s"), csv_rows)
+
+
+# ---------------------------------------------------------
+# Mode "graphs": figures for the report (doc/benchmarks/gemver_images/)
+# ---------------------------------------------------------
+RELATION_TEXT = {
+    "elementwise": "same element, same iteration",
+    "transposed": "{s_text} vs {t_text}:\nsame element after interchanging S{dst} (fusable)",
+    "needs all": "S{dst} reads all of {array}:\nblocks fusion",
+}
+
+
+def report_graphs():
+    import graphviz
+    from swiftpack import ast_to_cfg_dict, generate_ddg, render_cfg_from_dict, visualize_ddg
+    from swiftpack.smart import analyze, function_def, stage_graph, top_level_nests
+    os.makedirs(IMAGES_DIR, exist_ok=True)
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    tree = ast.parse(textwrap.dedent(GEMVER_SRC))
+
+    # - 1. Upstream DDG (swiftpack.ddg): misses S1 -> S2 and S3 -> S4
+    path = os.path.join(IMAGES_DIR, "gemver_ddg_upstream.png")
+    ddg = generate_ddg(tree)
+    with contextlib.redirect_stdout(io.StringIO()):
+        visualize_ddg(ddg, path)
+    print(f"Upstream DDG ({ddg.number_of_nodes()} statements): {path}")
+    for u, v, d in ddg.edges(data=True):
+        print(f"  {u}->{v} {d['dep_type']} {d['variable']} dist={d['distance_vector']}")
+
+    # - 2. Our stage-level dependence graph (swiftpack.smart.deps)
+    func = function_def(tree)
+    nests = top_level_nests(func)
+    infos = [analyze(nest) for nest in nests]
+    g = graphviz.Digraph("gemver_ddg", format="png")
+    g.attr(rankdir="TB", fontname="Helvetica", dpi="200")
+    g.attr("node", shape="box", style="rounded", fontname="Helvetica", fontsize="11")
+    g.attr("edge", fontname="Helvetica", fontsize="9")
+    for k, nest in enumerate(nests):
+        loops = " ".join(f"for {v}:" for v in infos[k].loop_vars)
+        stmt = ast.unparse(nest).splitlines()[-1].strip()
+        g.node(f"S{k + 1}", f"{STAGES[k]}\n{loops}\n{stmt}")
+    print("Stage-level dependence graph (ours):")
+    for e in stage_graph(func):
+        src, dst = f"S{e['src'] + 1}", f"S{e['dst'] + 1}"
+        if "carried_by" in e:
+            label = f"{e['array']}: sum carried by {e['carried_by']}\n({e['carried_by']} can't be parallel)"
+            g.edge(src, dst, label=label, color="gray40")
+        else:
+            s_acc = next(a for a in infos[e["src"]].accesses if a.array == e["array"] and a.write)
+            t_acc = next((a for a in infos[e["dst"]].accesses if a.array == e["array"] and not a.write),
+                         next(a for a in infos[e["dst"]].accesses if a.array == e["array"]))
+            how = RELATION_TEXT[e["relation"]].format(s_text=s_acc.text, t_text=t_acc.text,
+                                                      dst=e["dst"] + 1, array=e["array"])
+            color = {"elementwise": "black", "transposed": "blue", "needs all": "red"}[e["relation"]]
+            g.edge(src, dst, label=f"{e['array']} ({'/'.join(e['kinds'])})\n{how}", color=color)
+        print(f"  {src} -> {dst}: {e}")
+    out = g.render(filename="gemver_ddg", directory=IMAGES_DIR, cleanup=True)
+    print(f"  written to {out}")
+
+    # - 3. CFG (swiftpack.cfg). render_cfg_from_dict writes .dot/.pdf: keep those in results/
+    cfg = ast_to_cfg_dict(textwrap.dedent(GEMVER_SRC))
+    with contextlib.redirect_stdout(io.StringIO()):
+        dot = render_cfg_from_dict(cfg, output_filename=os.path.join(RESULTS_DIR, "gemver_cfg"))
+    dot.attr(dpi="200")
+    out = dot.render(filename="gemver_cfg", directory=IMAGES_DIR, format="png", cleanup=True)
+    print(f"CFG ({len(cfg)} basic blocks): {out}")
+
+
+# ---------------------------------------------------------
+# Mode "ir": LLVM IR vs assembly for the S4 loop
+# ---------------------------------------------------------
+IR_PATTERNS = {
+    "fmul fast <4 x double>": r"fmul fast <4 x double>",
+    "fadd fast <4 x double>": r"fadd fast <4 x double>",
+    "@llvm.fma.v4f64": r"@llvm\.fma\.v4f64",
+    "scalar fadd double": r"= fadd (?:[a-z]+ )*double ",
+}
+ASM_PATTERNS = {
+    "vfmadd...pd ymm (vector FMA)": r"vfn?madd\w*pd\s.*ymm",
+    "vmulpd / vaddpd ymm": r"v(?:mul|add)pd\s.*ymm",
+    "vaddsd / vfmadd...sd (scalar)": r"\b(?:vaddsd|vfn?madd\w*sd)\b",
+}
+
+
+def _block(lines, hit, is_label):
+    # - The basic block around line `hit`: from its label to the next label, or (assembly)
+    #   to the jump back to its own label, whichever comes first
+    start = hit
+    while start > 0 and not is_label(lines[start]):
+        start -= 1
+    name = lines[start].split(":")[0].strip()
+    end = start + 1
+    while end < len(lines) and not is_label(lines[end]):
+        end += 1
+        if re.search(rf"\bj\w*\s+{re.escape(name)}\b", lines[end - 1]):
+            break
+    return lines[start:end]
+
+
+# - Lines that show the math: accumulators (phi), multiply/add, fma calls, stores; loads are left out
+IR_KEEP = re.compile(r"^\S.*:|\bphi\b|\bfmul\b|\bfadd\b|\bcall\b|\bstore\b|\bbr\b")
+
+
+def _ir_excerpt(block, limit=20):
+    # - Keep the lines that show the computation; "..." marks skipped address arithmetic
+    out, skipped, kept = [], False, 0
+    for line in block:
+        if IR_KEEP.search(line):
+            if skipped:
+                out.append("  ...")
+            out.append(line)
+            skipped, kept = False, kept + 1
+        else:
+            skipped = True
+        if kept >= limit:
+            out.append("  ...")
+            break
+    return out
+
+
+def _asm_excerpt(block, head=12, tail=3):
+    # - A long (unrolled) loop: its first lines and the jump back
+    return block if len(block) <= head + tail + 1 else block[:head] + ["\t..."] + block[-tail:]
+
+
+def report_ir(n):
+    print(f"\nLLVM IR vs assembly for the S4 loop (w[i] += alpha * A[i, j] * x[j], ij order), N = {n}")
+    print(f"CPU: {cpu_name()}\n")
+    inputs = bench.initialize_gemver(n)
+    A, w, x = inputs[0], inputs[5], inputs[6]
+    ir_label = lambda l: re.match(r"^[\w.\-]+:", l) is not None
+    asm_label = lambda l: re.match(r"^\.?LBB\w*:|^\.L\w+:", l) is not None
+    excerpt = [f"# S4 loop of GEMVER (w[i] = w[i] + alpha * A[i, j] * x[j]), compiled by Numba "
+               f"on {cpu_name()}.", "# Generated by: python benchmarks/gemver_automation.py <N> ir", ""]
+    for label, fastmath, base in (("fastmath=True (Baseline 3's S4)", True, "3_fastmath_ij_ji_ij"),
+                                  ("fastmath=False (Baseline 1's S4)", False, "1_numba_naive")):
+        fn = bench.rejit(bench._stage4_ij, fastmath=fastmath)
+        fn(ALPHA, A.copy(), w.copy(), x)
+        ir = "\n".join(fn.inspect_llvm().values()).splitlines()
+        asm = "\n".join(fn.inspect_asm().values()).splitlines()
+        ir_counts = {k: sum(1 for l in ir if re.search(p, l)) for k, p in IR_PATTERNS.items()}
+        asm_counts = {k: sum(1 for l in asm if re.search(p, l)) for k, p in ASM_PATTERNS.items()}
+        print(f"{label}:")
+        for k, v in {**ir_counts, **asm_counts}.items():
+            print(f"  {k:<32} {v}")
+        vec_ir = ir_counts["fmul fast <4 x double>"] and ir_counts["fadd fast <4 x double>"]
+        if vec_ir and not ir_counts["@llvm.fma.v4f64"] and asm_counts["vfmadd...pd ymm (vector FMA)"]:
+            verdict = ("IR: separate fmul fast / fadd fast on <4 x double> (no fma intrinsic); "
+                       "asm: vfmadd...pd ymm -> the backend fused them (fastmath allows contraction).")
+        elif ir_counts["@llvm.fma.v4f64"]:
+            verdict = "IR already has @llvm.fma.v4f64."
+        elif not vec_ir and ir_counts["scalar fadd double"]:
+            verdict = ("IR: scalar fadd double chain (no <4 x double>): without fastmath LLVM may not "
+                       "reorder the sum, so it cannot use SIMD.")
+        else:
+            verdict = "Mixed; see the excerpt."
+        ir_hit = next((k for k, l in enumerate(ir) if re.search(r"fmul fast <4 x double>", l)), None) \
+            if vec_ir else next((k for k, l in enumerate(ir) if re.search(IR_PATTERNS["scalar fadd double"], l)), None)
+        asm_pat = ASM_PATTERNS["vfmadd...pd ymm (vector FMA)"] if vec_ir else ASM_PATTERNS["vaddsd / vfmadd...sd (scalar)"]
+        asm_hit = next((k for k, l in enumerate(asm) if re.search(asm_pat, l)), None)
+        ir_block = _block(ir, ir_hit, ir_label) if ir_hit is not None else []
+        if any(re.search(r"\bstore double\b", l) for l in ir_block):
+            verdict += " The sum w[i] is stored on every iteration (the store stays inside the loop)."
+        elif ir_block:
+            verdict += " The sum stays in registers inside the loop; w[i] is stored after it."
+        print(f"  -> {verdict}\n")
+        excerpt += [f"## {label} [{base}]", f"# {verdict}", "", "### LLVM IR (inner loop block)"]
+        excerpt += _ir_excerpt(ir_block) if ir_block else ["(not found)"]
+        excerpt += ["", "### Assembly (inner loop block)"]
+        excerpt += _asm_excerpt(_block(asm, asm_hit, asm_label)) if asm_hit is not None else ["(not found)"]
+        excerpt.append("")
+    os.makedirs(IMAGES_DIR, exist_ok=True)
+    path = os.path.join(IMAGES_DIR, "gemver_ir_excerpt.txt")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(excerpt))
+    print(f"Excerpt written to {path}")
+
+
+# ---------------------------------------------------------
+# Command line
+# ---------------------------------------------------------
+MODES = ("passes", "search", "graphs", "ir")
+
+
+def parse_args(argv):
+    n, modes, jobs = bench.DEFAULT_N, [], max(1, min(8, (os.cpu_count() or 2) // 2))
+    args = list(argv)
+    while args:
+        arg = args.pop(0)
+        if arg.startswith("--jobs"):
+            value = arg.split("=", 1)[1] if "=" in arg else (args.pop(0) if args else "")
+            jobs = int(value) if value.isdigit() and int(value) > 0 else jobs
+        elif arg in MODES:
+            modes.append(arg)
+        elif arg.isdigit() and int(arg) > 0:
+            n = int(arg)
+        else:
+            print(f"Ignoring unknown argument '{arg}'. Expected N, --jobs K, or one of: {', '.join(MODES)}.")
+    return n, modes, jobs
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--child"]:
+        child_main()
+        sys.exit(0)
+    N_input, modes, jobs = parse_args(sys.argv[1:])
+    if not modes:
+        print(f"Usage: python {os.path.basename(__file__)} [N] <mode> [--jobs K]\n"
+              f"Modes: {', '.join(MODES)}  (default N = {bench.DEFAULT_N})")
+        sys.exit(1)
+    for mode in modes:
+        if mode == "passes":
+            report_passes(N_input, jobs)
+        elif mode == "search":
+            report_search(N_input, jobs)
+        elif mode == "graphs":
+            report_graphs()
+        elif mode == "ir":
+            report_ir(N_input)

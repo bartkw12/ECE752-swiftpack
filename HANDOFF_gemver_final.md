@@ -553,7 +553,13 @@ each with a minimal code snippet:
    code when the two ranges differ (snippet: `range(A.shape[0])` / `range(B.shape[1])`).
 6. `LoopTiling` only strip-mines, so the iteration order doesn't change. The doc says tiling
    combines strip-mining and loop permutation.
-7. Smaller ones, in one issue:
+7. `LocalValueNumbering` blocks `LoopParallelism`: LVN rewrites every statement as
+   `tmp = expr; target = tmp`, and the DDG treats the scalar `tmp` as a dependence carried by the
+   outer loop (distance (1, 1), `<`), so `LoopParallelism(i)` becomes ILLEGAL. Numba privatizes
+   such scalars in a `prange`, so it is a false positive. It is also why the default scheduler
+   (LVN first) never parallelizes. Found by the `search` mode: "parallel i" is the fastest PASS
+   program, while "LVN, parallel i" is skipped as ILLEGAL.
+8. Smaller ones, in one issue:
    - The pipeline prints APPLIED when a pass changed nothing (`LoopUnrolling` on a `prange`
      loop).
    - `LoopUnrolling` ignores the step (`var + k` instead of `var + k * step`).
