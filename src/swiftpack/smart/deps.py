@@ -353,8 +353,13 @@ def _fusion_directions(s, t, levels):
     dist = {}
     for ds, dt in zip(s.dims, t.dims):
         if not (ds[0] == LOOP and dt[0] == LOOP and ds[1] in levels and dt[1] in levels):
-            return None, (f"{s.text} / {t.text}: a subscript is not a fused loop variable + constant "
-                          f"(spans many fused iterations, or unknown)")
+            # - Name the culprit: an unfused (inner) loop variable means one fused iteration
+            #   touches a whole range of elements
+            inner = next((d[1] for d in (ds, dt) if d[0] == LOOP and d[1] not in levels), None)
+            if inner:
+                return None, (f"{s.text} / {t.text}: {inner} is not a fused loop, so one fused "
+                              f"iteration touches all of the {inner} range")
+            return None, f"{s.text} / {t.text}: a subscript is not a fused loop variable + constant"
         if ds[1] != dt[1]:
             return None, f"{s.text} / {t.text}: subscripts pair different loop variables"
         if ds[1] in dist:

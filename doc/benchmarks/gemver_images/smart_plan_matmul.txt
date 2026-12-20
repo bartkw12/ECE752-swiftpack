@@ -1,0 +1,31 @@
+# SmartScheduler on matmul (the professor's kernel, with B_in)
+
+## Decisions (one line per rule, with the reason)
+
+[Smart] nest 0 (ijk, writes C_out): C_out[i, j], B_in[k, j] have j in the last dimension -> make j innermost: ijk -> ikj by exchange (j, k)
+[Smart] nest 0 (ikj, writes C_out): prange over i (outer loop, carries no dependence; its iterations are independent)
+[Smart] nest 0 (ikj, writes C_out): reuse: C_out[i, j] across k; A_in[i, k] across j; B_in[k, j] across i. No tiling: LoopTiling only strip-mines (same iteration order), and LoopExchange cannot move a tile loop outward (it swaps names, not ranges)
+[Smart] no AST unrolling: LLVM already unrolls and vectorizes the stride-1 inner loop (and LoopUnrolling has no remainder loop)
+[Smart] LocalValueNumbering last: the loop analysis above ran on the clean code
+
+## Plan (3 steps, all APPLIED by upstream's TransformationPipeline)
+
+1. LoopExchange on nest 0 (j, k)
+2. LoopParallelism on nest 0 (i)
+3. LocalValueNumbering
+
+## Transformed code
+
+```python
+def matmul(A_in, B_in, C_out):
+    __swiftpack_lvn_0 = A_in.shape[0]
+    n = __swiftpack_lvn_0
+    for i in prange(n):
+        for k in range(n):
+            for j in range(n):
+                C_out[i, j] += A_in[i, k] * B_in[k, j]
+```
+
+## Upstream's default scheduler on the same kernel
+
+LocalValueNumbering() ok; LoopExchange(j,k) ok; LoopTiling(i, 32) ok; LoopUnrolling(j, 32) ok; LoopParallelism(k) ILLEGAL
