@@ -11,6 +11,8 @@
 #     smart   the SmartScheduler (src/swiftpack/smart/scheduler.py) on GEMVER: plan, reasons,
 #             code, correctness, time; compared with upstream's scheduler and Baselines 11/12
 #     matmul  the SmartScheduler and upstream's default scheduler on the professor's matmul
+#     eval    the report's summary table: best manual baseline (computed), @swiftpack default
+#             scheduler, best provided-pass schedule (from `search`), SmartScheduler, libraries
 # - Not named *_bench.py: demos/run_roofline.py runs every benchmarks/*_bench.py.
 #
 # How a schedule is run
@@ -65,6 +67,8 @@ ALPHA, BETA = bench.ALPHA, bench.BETA
 CHECK_NS = (129, 512)                               # odd N exercises remainders
 UPSTREAM_FLAGS = {"parallel": True, "fastmath": True}   # @swiftpack's default njit flags
 RESULTS_DIR = "results"
+NOISY_RATIO = 2.0       # median > 2 x fastest call: threads were interrupted (busy machine)
+TIME_ATTEMPTS = 3       # re-time a noisy run up to this many times
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IMAGES_DIR = os.path.join(REPO_DIR, "doc", "benchmarks", "gemver_images")
 
@@ -228,7 +232,8 @@ def matmul_case(n, seed=0):
 
 
 def time_matmul(fn, n, min_time=0.3):
-    # - Same rule as check_and_time_warm: median of >= 9 calls and >= min_time seconds
+    # - Same rule as check_and_time_warm: median of >= 9 calls and >= min_time seconds;
+    #   returns (median, correct, fastest call)
     args, outs, expected = matmul_case(n)
     fn(*args)
     correct = np.allclose(outs[0], expected[0], rtol=1e-5, atol=1e-5)
@@ -237,7 +242,21 @@ def time_matmul(fn, n, min_time=0.3):
         start = time.perf_counter()
         fn(*args)
         times.append(time.perf_counter() - start)
-    return float(np.median(times)), correct
+    return float(np.median(times)), correct, float(min(times))
+
+
+def timed_until_quiet(measure):
+    # - measure() -> (median, correct, fastest). On a busy machine a parallel call can wait a whole
+    #   scheduler time slice for one preempted thread (0.15 ms -> 15 ms), and the median jumps.
+    # - Re-time while median > NOISY_RATIO x fastest; keep the quietest attempt, flag if none was quiet.
+    best = None
+    for _ in range(TIME_ATTEMPTS):
+        med, ok, fast = measure()
+        if best is None or med < best[0]:
+            best = (med, ok, fast)
+        if med <= NOISY_RATIO * fast:
+            return med, ok, False
+    return best[0], best[1], True
 
 
 def flop_count(kernel, n):
@@ -277,13 +296,14 @@ def child_main():
         emit(n=n, status="PASS" if ok else "WRONG")
     n = job.get("time_n")
     if n and kernel == "matmul":
-        elapsed, correct = time_matmul(fn, n)
-        emit(time_s=elapsed, correct=bool(correct))
+        elapsed, correct, noisy = timed_until_quiet(lambda: time_matmul(fn, n))
+        emit(time_s=elapsed, correct=bool(correct), noisy=noisy)
     elif n:
         inputs = bench.initialize_gemver(n)
         expected = bench.gemver_numpy_reference(ALPHA, BETA, *inputs)
-        elapsed, correct = bench.check_and_time_warm(fn, inputs, expected)
-        emit(time_s=elapsed, correct=bool(correct))
+        elapsed, correct, noisy = timed_until_quiet(
+            lambda: bench.check_and_time_warm(fn, inputs, expected, stats=True))
+        emit(time_s=elapsed, correct=bool(correct), noisy=noisy)
 
 
 SEVERITY = ("CRASH", "TIMEOUT", "COMPILE-ERROR", "OOB", "WRONG", "PASS")
@@ -318,7 +338,7 @@ class Runner:
         done = 0
         with ThreadPoolExecutor(max_workers=self.jobs) as pool:
             for p, r in pool.map(one, todo):
-                self.results[p] = {"checks": r["checks"], "time_s": None}
+                self.results[p] = {"checks": r["checks"], "time_s": None, "noisy": False}
                 done += 1
                 print(f"  checked {done}/{len(todo)}: {overall(r['checks'], self.ns)}", end="\r", flush=True)
         if todo:
@@ -337,6 +357,7 @@ class Runner:
                           boundscheck=False)
             if r.get("time_s") is not None and r.get("correct"):
                 self.results[(src, flags)]["time_s"] = r["time_s"]
+                self.results[(src, flags)]["noisy"] = bool(r.get("noisy"))
             print(f"  timed {k}/{len(todo)}", end="\r", flush=True)
         if todo:
             print()
@@ -356,13 +377,27 @@ def time_reference(n, rows=(("1_numba_naive", bench.gemver_numba_1), ("3_fastmat
     expected = bench.gemver_numpy_reference(ALPHA, BETA, *inputs)
     out = []
     for name, fn in rows:
-        t, ok = bench.check_and_time_warm(fn, inputs, expected)
-        out.append((name, bench.gemver_flop_count(n) / t / 1e9, t, ok))
+        t, ok, noisy = timed_until_quiet(lambda: bench.check_and_time_warm(fn, inputs, expected, stats=True))
+        out.append((name, bench.gemver_flop_count(n) / t / 1e9, t, ok, noisy))
     return out
 
 
 def fmt_num(v, spec):
     return "-" if v is None else format(v, spec)
+
+
+NOISY_NOTE = (f"(noisy) = every timing attempt had median > {NOISY_RATIO:g} x its fastest call: other "
+              f"programs interrupted the threads. Close them and re-run before using that number.")
+
+
+def noisy_note(flags):
+    # - The legend only when a row is marked
+    return [NOISY_NOTE] if any(flags) else []
+
+
+def gf_text(g, noisy):
+    # - GFLOP/s cell, marked when the timing was noisy
+    return fmt_num(g, ".2f") + (" (noisy)" if noisy and g is not None else "")
 
 
 def write_outputs(stem, md_text, header, rows):
@@ -422,18 +457,19 @@ def report_passes(n, jobs):
         t = runner.results[prog]["time_s"]
         g = runner.gflops(prog)
         md.append(f"| {name} | {steps_text(steps)} | `{orders}` | {cell(129)} | {cell(512)} | "
-                  f"{fmt_num(g, '.2f')} | {fmt_num(t and t * 1e3, '.3f')} |")
+                  f"{gf_text(g, runner.results[prog]['noisy'])} | {fmt_num(t and t * 1e3, '.3f')} |")
         csv_rows.append((n, name, steps_text(steps), orders, cell(129), cell(512), cell(n),
                          "" if g is None else g, "" if t is None else t,
                          " / ".join(f"{k}: {v[1]}" for k, v in checks.items() if v[1])))
-    for name, g, t, ok in refs:
-        md.append(f"| *{name} (hand-written, reference)* | - | - | - | - | {g:.2f} | {t * 1e3:.3f} |")
+    for name, g, t, ok, noisy in refs:
+        md.append(f"| *{name} (hand-written, reference)* | - | - | - | - | {gf_text(g, noisy)} | {t * 1e3:.3f} |")
     details = [(name, k, v[1]) for name, _, _, prog in entries
                for k, v in runner.results[prog]["checks"].items() if v[1]]
     if details:
         md += ["", "Details:", ""] + [f"- {name}, N={k}: {d}" for name, k, d in details]
     # - The legend goes into the .md too, so the table reads on its own
-    md += ["", "Loop orders: one entry per top-level nest (S1 S2 S3 S4); * = prange loop; "
+    md += [""] + noisy_note([runner.results[e[3]]["noisy"] for e in entries] + [r[4] for r in refs]) + [
+           "Loop orders: one entry per top-level nest (S1 S2 S3 S4); * = prange loop; "
            "i[4xj] = an i loop whose body holds 4 copies of the j loop.",
            f"GFLOP/s only where the bounds-checked run at N={n} passed."]
     md_text = "\n".join(md)
@@ -520,19 +556,21 @@ def report_search(n, jobs):
     ranked = sorted((p for p in programs if status_of[p] == "PASS" and runner.gflops(p)),
                     key=runner.gflops, reverse=True)
     lines += ["", f"Fastest correct programs at N={n} (PASS at every N; each with its first schedule):", "",
-              f"| # | GFLOP/s | Time (ms) | Loop orders | Schedules | First schedule |",
+              "| # | GFLOP/s | Time (ms) | Loop orders | Schedules | First schedule |",
               "| :--- | :--- | :--- | :--- | :--- | :--- |"]
     for k, p in enumerate(ranked[:10], 1):
         own = [e for e in entries if e[3] == p]
-        lines.append(f"| {k} | {runner.gflops(p):.2f} | {runner.results[p]['time_s'] * 1e3:.3f} | `{own[0][2]}` | "
+        lines.append(f"| {k} | {gf_text(runner.gflops(p), runner.results[p]['noisy'])} | "
+                     f"{runner.results[p]['time_s'] * 1e3:.3f} | `{own[0][2]}` | "
                      f"{len(own)} | {own[0][0]} |")
-    for name, g, t, ok in refs:
-        lines.append(f"| ref | {g:.2f} | {t * 1e3:.3f} | | | *{name} (hand-written)* |")
+    for name, g, t, ok, noisy in refs:
+        lines.append(f"| ref | {gf_text(g, noisy)} | {t * 1e3:.3f} | | | *{name} (hand-written)* |")
     if ranked:
         best = ranked[0]
         first = next(e for e in entries if e[3] == best)
         lines += ["", f"Best `@swiftpack` with the provided passes: **{runner.gflops(best):.2f} GFLOP/s**, "
                       f"schedule \"{first[0]}\" ({steps_text(first[1])})."]
+    lines += [""] + noisy_note([runner.results[p]["noisy"] for p in ranked[:10]] + [r[4] for r in refs])
     md_text = "\n".join(lines)
     print("\n" + md_text)
     print(f"\nSearch took {time.perf_counter() - start:.0f} s.")
@@ -588,17 +626,18 @@ def comparison(n, runner, rows, refs):
         g = runner.gflops(prog)
         status = [r["checks"].get(k, ("-", ""))[0] for k in ns]
         md.append(f"| {name} | `{loop_orders(tree)}` | {flags_text(prog[1])} | " + " | ".join(status) +
-                  f" | {fmt_num(g, '.2f')} | {fmt_num(r['time_s'] and r['time_s'] * 1e3, '.3f')} |")
+                  f" | {gf_text(g, r['noisy'])} | {fmt_num(r['time_s'] and r['time_s'] * 1e3, '.3f')} |")
         csv_rows.append((n, name, loop_orders(tree), flags_text(prog[1]), *status,
                          "" if g is None else g, "" if r["time_s"] is None else r["time_s"]))
-    for name, g, t, ok in refs:
+    for name, g, t, ok, noisy in refs:
         md.append(f"| *{name} (hand-written)* | | | " + " | ".join("" for _ in ns) +
-                  f" | {g:.2f} | {t * 1e3:.3f} |")
+                  f" | {gf_text(g, noisy)} | {t * 1e3:.3f} |")
     details = [f"- {name}, N={k}: {v[1]}" for name, _, prog in rows
                for k, v in runner.results[prog]["checks"].items() if v[1]]
     if details:
         md += ["", "Details:", ""] + details
-    md += ["", "Loop orders: one entry per top-level nest; * = prange loop. "
+    md += [""] + noisy_note([runner.results[prog]["noisy"] for _, _, prog in rows] + [r[4] for r in refs]) + [
+           "Loop orders: one entry per top-level nest; * = prange loop. "
                f"GFLOP/s only where the bounds-checked run at N={n} passed."]
     return md, csv_rows
 
@@ -674,6 +713,161 @@ def report_matmul(n, jobs):
     md = plan_md + ["", f"## Correctness and speed (N = {n}, {cpu_name()})", ""] + table
     write_outputs(os.path.join(RESULTS_DIR, f"automation_matmul_N{n}"), "\n".join(md),
                   ("n", "program", "loop_orders", "flags", *[f"n{k}" for k in runner.ns], "gflops", "time_s"),
+                  csv_rows)
+
+
+# ---------------------------------------------------------
+# Mode "eval": the report's summary table
+# ---------------------------------------------------------
+# - Best manual is computed: the fastest PASS Numba baseline, without 10 (NumPy), 18 (BLAS) and
+#   20 (column-major A: a data-layout change, not a compiler transformation). 19 counts.
+# - Every row is timed in this session: baselines in this process (warm, check_and_time_warm),
+#   swiftpack programs in children (bounds-checked first, then timed).
+# - Abs speedup = 0_python_naive time / time. Python 0 is read from the same session's
+#   results/gemver_results_N<N>.csv (md mode): timing it again at N = 4096 takes minutes.
+NOT_MANUAL = ("10_", "18_", "20_")
+
+
+def time_baselines(n):
+    # - (name, seconds, correct, noisy) for every baseline of the main table except Python 0
+    inputs = bench.initialize_gemver(n)
+    inputs_f = (np.asfortranarray(inputs[0]),) + tuple(inputs[1:])     # Baseline 20's layout
+    expected = bench.gemver_numpy_reference(ALPHA, BETA, *inputs)
+    out = []
+    entries = bench.baseline_functions(bench.default_panel_width(n))
+    for k, (name, fn, *extra) in enumerate(entries, 1):
+        t, ok, noisy = timed_until_quiet(lambda: bench.check_and_time_warm(
+            fn, inputs_f if name.startswith("20_") else inputs, expected, tuple(extra[0]) if extra else (),
+            stats=True))
+        out.append((name, t, bool(ok), noisy))
+        print(f"  baseline {k}/{len(entries)}", end="\r", flush=True)
+    print()
+    return out
+
+
+def python_time_from_csv(n):
+    # - (seconds, path, modified time) or None
+    path = os.path.join(RESULTS_DIR, f"gemver_results_N{n}.csv")
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            if row["baseline"] == "0_python_naive":
+                return float(row["time_s"]), path, time.strftime("%Y-%m-%d %H:%M",
+                                                                 time.localtime(os.path.getmtime(path)))
+    return None
+
+
+def best_search_schedule(n):
+    # - (name, plan, note): the fastest PASS schedule of this session's `search` CSV
+    path = os.path.join(RESULTS_DIR, f"automation_search_N{n}.csv")
+    plans = dict(search_space())
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            rows = [r for r in csv.DictReader(fh) if r["outcome"] == "PASS" and r["gflops"]]
+        if rows:
+            best = max(rows, key=lambda r: float(r["gflops"]))
+            return best["schedule"], plans[best["schedule"]], f"from {path}"
+    return "parallel i", plans["parallel i"], (f"{path} not found: using \"parallel i\", the best "
+                                               f"schedule of the N = 512 search; run `{n} search` first")
+
+
+def passes_over_A(tree):
+    # - Same rule as gemver_passes_over_A: a top-level nest that writes A reads and writes it
+    #   (2 passes), one that only reads it is 1 pass (unfused 4, S1 + S2 fused 3)
+    from swiftpack.smart import analyze, function_def, top_level_nests
+    total = 0
+    for nest in top_level_nests(function_def(tree)):
+        acc = [a for a in analyze(nest).accesses if a.array == "A"]
+        total += 2 if any(a.write for a in acc) else 1 if acc else 0
+    return total
+
+
+def report_eval(n, jobs):
+    banner("Evaluation: manual baselines vs @swiftpack vs libraries", n)
+    py = python_time_from_csv(n)
+    print("0_python_naive: " + (f"{py[0]:.3f} s from {py[1]} (written {py[2]}; must be this session's "
+                                 f"`{n} md` run)" if py else
+                                 f"results/gemver_results_N{n}.csv not found: no Abs speedup "
+                                 f"(run `python benchmarks/gemver_numba_bench.py {n} md` first)"))
+    search_name, search_plan, search_note = best_search_schedule(n)
+    print(f"Best provided-pass schedule: \"{search_name}\" ({search_note})\n")
+
+    print("Timing the baselines (this process)...")
+    base = time_baselines(n)
+    flops = bench.gemver_flop_count(n)
+    manual = [b for b in base if b[2] and not b[0].startswith(NOT_MANUAL)]
+    best_manual = min(manual, key=lambda b: b[1])
+    by_name = {b[0]: b for b in base}
+    colmajor = min((b for b in base if b[0].startswith("20_") and b[2]), key=lambda b: b[1], default=None)
+
+    sched, smart_tree, _ = run_smart(GEMVER_SRC)
+    default_tree, _ = run_plan(AutoTileAndParallelizeScheduler().schedule(None))
+    search_tree, search_steps = run_plan(search_plan)
+    sp_rows = [("`@swiftpack` default scheduler", default_tree,
+                (ast.unparse(default_tree), flags_key(UPSTREAM_FLAGS))),
+               (f"`@swiftpack` best provided-pass schedule (\"{search_name}\")", search_tree,
+                (ast.unparse(search_tree), flags_key(UPSTREAM_FLAGS))),
+               ("`@swiftpack` SmartScheduler", smart_tree,
+                (ast.unparse(smart_tree), flags_key(smart_flags(smart_tree))))]
+    runner = Runner(n, jobs)
+    print("Checking the swiftpack programs with bounds checking...")
+    runner.check_all([r[2] for r in sp_rows])
+    print("Timing them...")
+    runner.time_all([r[2] for r in sp_rows])
+
+    def row(name, t, passes, correct, noisy=False):
+        g = flops / t / 1e9 if t else None
+        speed = py[0] / t if (py and t) else None
+        return (name, g, t, speed, passes, correct, noisy)
+
+    pw = bench.default_panel_width(n)
+    rows = [row(f"Best manual: {best_manual[0]}", best_manual[1],
+                bench.gemver_passes_over_A(best_manual[0], n, pw), "PASS", best_manual[3])]
+    for name, tree, prog in sp_rows:
+        r = runner.results[prog]
+        status = overall(r["checks"], runner.ns)
+        bad = [f"{v[0]} at N={k}" for k, v in sorted(r["checks"].items()) if v[0] != "PASS"]
+        rows.append(row(name, r["time_s"], passes_over_A(tree), "PASS" if status == "PASS" else
+                        "no: " + ", ".join(bad), r["noisy"]))
+    for lib in ("18_blas", "10_numpy"):
+        b = by_name[lib]
+        rows.append(row(f"Library: {lib}", b[1], bench.gemver_passes_over_A(lib, n, pw),
+                        "PASS" if b[2] else "FAIL", b[3]))
+    if colmajor:
+        rows.append(row(f"*Footnote: {colmajor[0]} (changes the data layout, not a compiler transformation)*",
+                        colmajor[1], bench.gemver_passes_over_A(colmajor[0], n, pw), "PASS", colmajor[3]))
+
+    md = ["| Implementation | GFLOP/s | Time (ms) | Abs speedup | Passes over A | Correct |",
+          "| :--- | :--- | :--- | :--- | :--- | :--- |"]
+    for name, g, t, speed, passes, correct, noisy in rows:
+        md.append(f"| {name} | {gf_text(g, noisy)} | {fmt_num(t and t * 1e3, '.3f')} | "
+                  f"{fmt_num(speed, '.1f')} | {passes} | {correct} |")
+    smart_t = runner.results[sp_rows[2][2]]["time_s"]
+    notes = ["", f"N = {n}, {cpu_name()}, Numba threads: {bench.get_num_threads()}.",
+             f"Best manual = fastest of {len(manual)} PASS Numba baselines (not 10, 18, 20); "
+             f"runner-up: " + ", ".join(f"{b[0]} {flops / b[1] / 1e9:.2f}"
+                                       for b in sorted(manual, key=lambda b: b[1])[1:3]) + " GFLOP/s.",
+             f"Best provided-pass schedule: \"{search_name}\" ({steps_text(search_steps)}; {search_note})."]
+    if smart_t:
+        notes.append(f"SmartScheduler: {100 * best_manual[1] / smart_t:.0f}% of the best manual speed, "
+                     f"{by_name['18_blas'][1] / smart_t:.2f}x 18_blas.")
+    if py:
+        notes.append(f"Abs speedup vs 0_python_naive ({py[0]:.3f} s, from {py[1]}, written {py[2]}).")
+    else:
+        notes.append("Abs speedup: no 0_python_naive time (run md mode at this N first).")
+    noisy_rows = [b[0] for b in base if b[3]]
+    if noisy_rows or any(r[6] for r in rows):
+        notes.append(NOISY_NOTE + (f" Noisy baselines: {', '.join(noisy_rows)}." if noisy_rows else ""))
+    md += notes
+    md_text = "\n".join(md)
+    print("\n" + md_text)
+    csv_rows = [(n, name, "" if g is None else g, "" if t is None else t, "" if s_ is None else s_, p, c, noisy)
+                for name, g, t, s_, p, c, noisy in rows]
+    csv_rows += [(n, f"baseline {b[0]}", flops / b[1] / 1e9, b[1], py[0] / b[1] if py else "",
+                  bench.gemver_passes_over_A(b[0], n, pw), "PASS" if b[2] else "FAIL", b[3]) for b in base]
+    write_outputs(os.path.join(RESULTS_DIR, f"automation_eval_N{n}"), md_text,
+                  ("n", "implementation", "gflops", "time_s", "abs_speedup", "passes_over_A", "correct", "noisy"),
                   csv_rows)
 
 
@@ -856,7 +1050,7 @@ def report_ir(n):
 # ---------------------------------------------------------
 # Command line
 # ---------------------------------------------------------
-MODES = ("passes", "search", "graphs", "ir", "smart", "matmul")
+MODES = ("passes", "search", "graphs", "ir", "smart", "matmul", "eval")
 
 
 def parse_args(argv):
@@ -898,3 +1092,5 @@ if __name__ == "__main__":
             report_smart(N_input, jobs)
         elif mode == "matmul":
             report_matmul(N_input, jobs)
+        elif mode == "eval":
+            report_eval(N_input, jobs)

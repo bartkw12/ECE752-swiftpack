@@ -415,7 +415,7 @@ def can_fuse(nest_a, nest_b, depth):
             if first in (">", "*"):
                 return Verdict(False, f"{s.text} / {t.text}: directions {tuple(dirs)} over {tuple(levels)}"
                                       + (" ('*': the level is in neither subscript)" if first == "*" else ""))
-    return Verdict(True, f"every shared element is touched by b at the same or a later fused iteration")
+    return Verdict(True, "every shared element is touched by b at the same or a later fused iteration")
 
 
 # ---------------------------------------------------------------------------

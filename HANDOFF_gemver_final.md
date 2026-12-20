@@ -512,6 +512,25 @@ Abs speedup is relative to `0_python_naive`, as in the main table.
 - Passes over A: `gemver_passes_over_A` for baselines. For the swiftpack rows, count them from
   the transformed code: 4 unfused, 3 with S1+S2 fused.
 
+**Status (Dec 19): done.** `python benchmarks/gemver_automation.py <N> eval` writes
+`results/automation_eval_N<N>.md` / `.csv` (the CSV also lists every baseline).
+
+- Every row is timed in the eval session: the baselines in the parent process (same list as the
+  main table: `baseline_functions(pw)`, moved to module level in the bench file), the swiftpack
+  programs in children after the bounds-checked run. Python 0 comes from
+  `results/gemver_results_N<N>.csv`, and the best-search row from
+  `results/automation_search_N<N>.csv`; both must come from the same session, so run `md` and
+  `search` at that N first (eval prints the CSV's write time, and falls back to "parallel i"
+  with a note when the search CSV is missing).
+- **Timing noise (found on the laptop).** Numba uses every hardware thread, and its OpenMP
+  workers busy-wait. When another program (a browser) takes a core, a parallel call waits a whole
+  scheduler time slice for the preempted thread: 0.15 ms becomes about 15 ms, and if more than
+  half the calls are hit, the median is 100x too slow. `check_and_time_warm(..., stats=True)`
+  now also returns the fastest call. gemver_automation re-times a run whose median is more than
+  2x its fastest call (up to 3 attempts), and marks it "(noisy)" if no attempt was quiet.
+  `4_parallel_inner` can stay noisy by itself (fork/join per row). On the 5900X: close the
+  browser and everything else, and re-run any table that shows "(noisy)".
+
 ---
 
 ## Task 5 (M4): rewrite `doc/benchmarks/gemver.md`
@@ -612,7 +631,8 @@ python benchmarks/gemver_automation.py 4096 passes
 python benchmarks/gemver_automation.py 4096 search
 python benchmarks/gemver_automation.py 4096 smart
 python benchmarks/gemver_automation.py 512 smart                    # the N = 512 cache effect (Task 3 status)
-python benchmarks/gemver_automation.py 4096 eval
+python benchmarks/gemver_automation.py 512 search                   # eval reads the best schedule from it
+python benchmarks/gemver_automation.py 4096 eval                    # needs 4096 md + 4096 search (above)
 python benchmarks/gemver_automation.py 512 eval
 python benchmarks/gemver_automation.py 512 ir
 ```
