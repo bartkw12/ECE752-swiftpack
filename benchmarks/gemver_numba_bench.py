@@ -1676,12 +1676,13 @@ def gemver_flop_count(n):
 #     - Once A is larger than the L3, both ways give the same time.
 # - PolyBench/C flushes the cache before its single timed call (cold start).
 #   The scale mode shows what happens once A no longer fits in the cache.
-def check_and_time_warm(fn, inputs, expected, extra=(), single=False, min_time=0.3):
+def check_and_time_warm(fn, inputs, expected, extra=(), single=False, min_time=0.3, stats=False):
     # - inputs: initialize_gemver(N); expected: gemver_numpy_reference(ALPHA, BETA, *inputs).
     # - extra: arguments after z (17b's start row, Baseline 19's panel width).
     # - Median of >= 9 calls and >= min_time seconds (at most 200 calls).
     # - single: time one call only (pure Python is too slow to repeat).
-    # - Returns (median seconds, correct).
+    # - Returns (median seconds, correct); stats=True adds the fastest call (median >> fastest
+    #   means other programs interrupted the threads: gemver_automation.py re-times such runs).
     A0, u1, v1, u2, v2, w0, x0, y, z = inputs
     # - order="K" keeps A's layout: ndarray.copy() defaults to C order and would silently
     #   turn Baseline 20's column-major A back into row-major (still correct, wrong speed)
@@ -1695,6 +1696,8 @@ def check_and_time_warm(fn, inputs, expected, extra=(), single=False, min_time=0
         start = time.perf_counter()
         fn(ALPHA, BETA, A, u1, v1, u2, v2, w, x, y, z, *extra)
         times.append(time.perf_counter() - start)
+    if stats:
+        return float(np.median(times)), correct, float(min(times))
     return float(np.median(times)), correct
 
 
@@ -1709,6 +1712,43 @@ BLAS_MT_ROWS = (
     "19_fused_panel_mk",
     "19_fused_panel_par",
 )
+
+# Baseline list (every Numba / NumPy / BLAS version; Python 0 is timed separately)
+# - Module level so gemver_automation.py's eval mode times exactly the same list.
+def baseline_functions(pw):
+    return [
+        ("1_numba_naive", gemver_numba_1),
+        ("2_order_ij_ij_ij", gemver_2_ij_ij_ij),
+        ("2_order_ij_ji_ij", gemver_2_ij_ji_ij),
+        ("2_order_ji_ji_ji", gemver_2_ji_ji_ji),
+        ("2_order_ji_ij_ji", gemver_2_ji_ij_ji),
+        ("3_fastmath_ij_ji_ij", gemver_opt_flags_3),
+        ("4_parallel_rows", gemver_parallel_rows_4),
+        ("4_parallel_inner", gemver_parallel_inner_4),
+        ("5_blocked_parallel", gemver_blocked_parallel_5),
+        ("6_blocked_np_dot", gemver_blocked_np_dot_6),
+        ("7_blocked_temp_copy", gemver_blocked_temp_copy_7),
+        ("8_two_level_blocked", gemver_two_level_blocked_8),
+        ("9_blocked_zero_alloc", gemver_blocked_zero_alloc_9),
+        ("10_numpy", gemver_numpy_10),
+        ("11_fused_fastmath", gemver_fused_11),
+        ("12_fused_parallel", gemver_fused_parallel_12),
+        ("15_tiled_microkernel", gemver_tiled_microkernel_15),
+        ("16_no_hoist", gemver_no_hoist_16),
+        ("17_fused_unroll_jam", gemver_fused_unroll_jam_17),
+        # third element: extra arguments after z (17b: start row 0, 19: panel width)
+        ("17b_unroll_jam_runtime_start", gemver_fused_unroll_jam_17b, (0,)),
+        ("17_fused_unroll_jam_par", gemver_fused_unroll_jam_parallel_17),
+        ("18_blas", gemver_blas_18),
+        ("19_fused_panel", gemver_fused_panel_19, (pw,)),
+        ("19_fused_panel_mk", gemver_fused_panel_mk_19, (pw,)),
+        ("19_fused_panel_par", gemver_fused_panel_par_19, (pw,)),
+        # 20: column-major A (layout change, converted outside the timed call)
+        ("20_colmajor", gemver_colmajor_20),
+        ("20_colmajor_mk", gemver_colmajor_mk_20, (0,)),
+        ("20_colmajor_par", gemver_colmajor_par_20),
+    ]
+
 
 def run_benchmark(vector_size=DEFAULT_N, blas_mt=False, pw=None):
     # pw: panel width for Baseline 19 (None = default_panel_width(N), or --pw on the command line)
@@ -1748,38 +1788,7 @@ def run_benchmark(vector_size=DEFAULT_N, blas_mt=False, pw=None):
         results.append(("0_python_naive", gflops, elapsed, is_correct))
 
     # Baseline functions list
-    functions = [
-        ("1_numba_naive", gemver_numba_1),
-        ("2_order_ij_ij_ij", gemver_2_ij_ij_ij),
-        ("2_order_ij_ji_ij", gemver_2_ij_ji_ij),
-        ("2_order_ji_ji_ji", gemver_2_ji_ji_ji),
-        ("2_order_ji_ij_ji", gemver_2_ji_ij_ji),
-        ("3_fastmath_ij_ji_ij", gemver_opt_flags_3),
-        ("4_parallel_rows", gemver_parallel_rows_4),
-        ("4_parallel_inner", gemver_parallel_inner_4),
-        ("5_blocked_parallel", gemver_blocked_parallel_5),
-        ("6_blocked_np_dot", gemver_blocked_np_dot_6),
-        ("7_blocked_temp_copy", gemver_blocked_temp_copy_7),
-        ("8_two_level_blocked", gemver_two_level_blocked_8),
-        ("9_blocked_zero_alloc", gemver_blocked_zero_alloc_9),
-        ("10_numpy", gemver_numpy_10),
-        ("11_fused_fastmath", gemver_fused_11),
-        ("12_fused_parallel", gemver_fused_parallel_12),
-        ("15_tiled_microkernel", gemver_tiled_microkernel_15),
-        ("16_no_hoist", gemver_no_hoist_16),
-        ("17_fused_unroll_jam", gemver_fused_unroll_jam_17),
-        # third element: extra arguments after z (17b: start row 0, 19: panel width)
-        ("17b_unroll_jam_runtime_start", gemver_fused_unroll_jam_17b, (0,)),
-        ("17_fused_unroll_jam_par", gemver_fused_unroll_jam_parallel_17),
-        ("18_blas", gemver_blas_18),
-        ("19_fused_panel", gemver_fused_panel_19, (pw,)),
-        ("19_fused_panel_mk", gemver_fused_panel_mk_19, (pw,)),
-        ("19_fused_panel_par", gemver_fused_panel_par_19, (pw,)),
-        # 20: column-major A (layout change, converted outside the timed call)
-        ("20_colmajor", gemver_colmajor_20),
-        ("20_colmajor_mk", gemver_colmajor_mk_20, (0,)),
-        ("20_colmajor_par", gemver_colmajor_par_20),
-    ]
+    functions = baseline_functions(pw)
 
     # blas_mt mode: small table, and the BLAS row is renamed to show its threads
     if blas_mt:
