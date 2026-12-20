@@ -8,6 +8,9 @@
 #     search  every combination of the provided passes (252 schedules), best correct one
 #     graphs  report figures: upstream DDG, our stage-level dependence graph, CFG
 #     ir      LLVM IR vs assembly for the S4 loop, with and without fastmath
+#     smart   the SmartScheduler (src/swiftpack/smart/scheduler.py) on GEMVER: plan, reasons,
+#             code, correctness, time; compared with upstream's scheduler and Baselines 11/12
+#     matmul  the SmartScheduler and upstream's default scheduler on the professor's matmul
 # - Not named *_bench.py: demos/run_roofline.py runs every benchmarks/*_bench.py.
 #
 # How a schedule is run
@@ -55,7 +58,8 @@ from numba import njit, prange
 
 from swiftpack import LocalValueNumbering, LoopExchange, LoopParallelism, LoopTiling, LoopUnrolling
 from swiftpack.scheduler import AutoTileAndParallelizeScheduler
-from swiftpack.smart import FixedScheduler, OnNest, transform
+from swiftpack.smart import FixedScheduler, OnNest, SmartScheduler, plan_text, transform
+from swiftpack.smart.compile import has_prange
 
 ALPHA, BETA = bench.ALPHA, bench.BETA
 CHECK_NS = (129, 512)                               # odd N exercises remainders
@@ -79,6 +83,17 @@ def gemver(alpha, beta, A, u1, v1, u2, v2, w, x, y, z):
     for i in range(n):
         for j in range(n):
             w[i] = w[i] + alpha * A[i, j] * x[j]
+'''
+
+# The professor's matmul kernel (test/test_matmul_transformer.py), with B_in: his test reads an
+# undefined global B, so every schedule raises a TypingError that the test swallows.
+MATMUL_SRC = '''
+def matmul(A_in, B_in, C_out):
+    n = A_in.shape[0]
+    for i in range(n):
+        for j in range(n):
+            for k in range(n):
+                C_out[i, j] += A_in[i, k] * B_in[k, j]
 '''
 
 STAGES = ("S1: A = A + u1 v1^T + u2 v2^T", "S2: x = x + beta A^T y", "S3: x = x + z",
@@ -195,14 +210,50 @@ def run_child(job, boundscheck, threads=None, timeout=900):
     return out
 
 
+def gemver_case(n):
+    # - (call arguments, outputs to compare, expected outputs)
+    inputs = bench.initialize_gemver(n)
+    expected = bench.gemver_numpy_reference(ALPHA, BETA, *inputs)
+    A0, u1, v1, u2, v2, w0, x0, y, z = inputs
+    A, x, w = A0.copy(), x0.copy(), w0.copy()
+    return (ALPHA, BETA, A, u1, v1, u2, v2, w, x, y, z), (A, x, w), expected
+
+
+def matmul_case(n, seed=0):
+    # - C_out += A_in @ B_in
+    r = np.random.default_rng(seed)
+    A, B, C0 = r.random((n, n)), r.random((n, n)), r.random((n, n))
+    C = C0.copy()
+    return (A, B, C), (C,), (C0 + A @ B,)
+
+
+def time_matmul(fn, n, min_time=0.3):
+    # - Same rule as check_and_time_warm: median of >= 9 calls and >= min_time seconds
+    args, outs, expected = matmul_case(n)
+    fn(*args)
+    correct = np.allclose(outs[0], expected[0], rtol=1e-5, atol=1e-5)
+    times = []
+    while len(times) < 9 or (sum(times) < min_time and len(times) < 200):
+        start = time.perf_counter()
+        fn(*args)
+        times.append(time.perf_counter() - start)
+    return float(np.median(times)), correct
+
+
+def flop_count(kernel, n):
+    return 2 * n ** 3 if kernel == "matmul" else bench.gemver_flop_count(n)
+
+
 def child_main():
-    # - Child side. stdin: {"source", "flags", "check": [N...], "time_n": N or null}
+    # - Child side. stdin: {"source", "flags", "kernel", "check": [N...], "time_n": N or null}
     from numba.core.errors import NumbaError
     job = json.loads(sys.stdin.read())
     tree = ast.parse(job["source"])
     scope, local = {"np": np, "prange": prange}, {}
     exec(compile(tree, "<gemver_automation>", "exec"), scope, local)
     fn = njit(**job["flags"])(local[tree.body[0].name])
+    kernel = job.get("kernel", "gemver")
+    case = matmul_case if kernel == "matmul" else gemver_case
 
     def emit(**msg):
         print(json.dumps(msg), flush=True)
@@ -212,12 +263,9 @@ def child_main():
         if broken:
             emit(n=n, status="COMPILE-ERROR", detail=broken)
             continue
-        inputs = bench.initialize_gemver(n)
-        expected = bench.gemver_numpy_reference(ALPHA, BETA, *inputs)
-        A0, u1, v1, u2, v2, w0, x0, y, z = inputs
-        A, x, w = A0.copy(), x0.copy(), w0.copy()
+        args, outs, expected = case(n)
         try:
-            fn(ALPHA, BETA, A, u1, v1, u2, v2, w, x, y, z)
+            fn(*args)
         except NumbaError as e:
             broken = str(e).strip().splitlines()[-1][:160] if str(e).strip() else type(e).__name__
             emit(n=n, status="COMPILE-ERROR", detail=broken)
@@ -225,10 +273,13 @@ def child_main():
         except Exception as e:                 # IndexError (serial) / SystemError (prange)
             emit(n=n, status="OOB", detail=f"{type(e).__name__}: {str(e).splitlines()[0][:100] if str(e) else ''}")
             continue
-        ok = all(np.allclose(g, e, rtol=1e-5, atol=1e-5) for g, e in zip((A, x, w), expected))
+        ok = all(np.allclose(g, e, rtol=1e-5, atol=1e-5) for g, e in zip(outs, expected))
         emit(n=n, status="PASS" if ok else "WRONG")
     n = job.get("time_n")
-    if n:
+    if n and kernel == "matmul":
+        elapsed, correct = time_matmul(fn, n)
+        emit(time_s=elapsed, correct=bool(correct))
+    elif n:
         inputs = bench.initialize_gemver(n)
         expected = bench.gemver_numpy_reference(ALPHA, BETA, *inputs)
         elapsed, correct = bench.check_and_time_warm(fn, inputs, expected)
@@ -247,8 +298,8 @@ def overall(checks, ns):
 class Runner:
     """Checks and times programs; each distinct source text runs once."""
 
-    def __init__(self, n_time, jobs):
-        self.n_time, self.jobs = n_time, jobs
+    def __init__(self, n_time, jobs, kernel="gemver"):
+        self.n_time, self.jobs, self.kernel = n_time, jobs, kernel
         self.ns = sorted(set(CHECK_NS) | {n_time})
         self.results = {}           # (source, flags) -> dict
 
@@ -258,7 +309,8 @@ class Runner:
 
         def one(p):
             src, flags = p
-            r = run_child({"source": src, "flags": dict(flags), "check": self.ns}, boundscheck=True, threads=2)
+            r = run_child({"source": src, "flags": dict(flags), "check": self.ns, "kernel": self.kernel},
+                          boundscheck=True, threads=2)
             if r.get("status") in ("CRASH", "TIMEOUT"):
                 for n in self.ns:
                     r["checks"].setdefault(n, (r["status"], r.get("detail", "")))
@@ -281,7 +333,8 @@ class Runner:
             return self.results[p]["checks"].get(self.n_time, ("",))[0] == "PASS"
         todo = [p for p in dict.fromkeys(programs) if ok(p) and self.results[p]["time_s"] is None]
         for k, (src, flags) in enumerate(todo, 1):
-            r = run_child({"source": src, "flags": dict(flags), "time_n": self.n_time}, boundscheck=False)
+            r = run_child({"source": src, "flags": dict(flags), "time_n": self.n_time, "kernel": self.kernel},
+                          boundscheck=False)
             if r.get("time_s") is not None and r.get("correct"):
                 self.results[(src, flags)]["time_s"] = r["time_s"]
             print(f"  timed {k}/{len(todo)}", end="\r", flush=True)
@@ -290,7 +343,7 @@ class Runner:
 
     def gflops(self, p):
         t = self.results[p]["time_s"]
-        return bench.gemver_flop_count(self.n_time) / t / 1e9 if t else None
+        return flop_count(self.kernel, self.n_time) / t / 1e9 if t else None
 
 
 def flags_key(flags):
@@ -493,6 +546,138 @@ def report_search(n, jobs):
 
 
 # ---------------------------------------------------------
+# Modes "smart" and "matmul": the SmartScheduler
+# ---------------------------------------------------------
+def smart_flags(tree):
+    # - Rule 7 (what smart_compile does): fastmath always, parallel only if there is a prange
+    return {"parallel": has_prange(tree), "fastmath": True}
+
+
+def run_smart(src, **kw):
+    # - The SmartScheduler through upstream's pipeline; every step must be APPLIED, because the
+    #   plan's nest numbers are only right if nothing was skipped
+    sched = SmartScheduler(verbose=False, **kw)
+    tree, log = transform(src, sched)
+    if len(log) != len(sched.plan) or not all("APPLIED" in line for line in log):
+        raise SystemExit("SmartScheduler: a planned step was not APPLIED:\n" + "\n".join(log))
+    return sched, tree, log
+
+
+def plan_log_lines(title, sched, tree):
+    plan = plan_text(sched.plan)
+    return ([f"# {title}", "", "## Decisions (one line per rule, with the reason)", ""] + sched.decisions +
+            ["", f"## Plan ({len(plan)} steps, all APPLIED by upstream's TransformationPipeline)", ""] +
+            [f"{k}. {t}" for k, t in enumerate(plan, 1)] +
+            ["", "## Transformed code", "", "```python", ast.unparse(tree), "```"])
+
+
+def flags_text(flags):
+    on = [k for k, v in sorted(dict(flags).items()) if v]
+    return ", ".join(on) or "none"
+
+
+def comparison(n, runner, rows, refs):
+    # - rows: [(name, tree, (source, flags))]
+    ns = runner.ns
+    md = ["| Program | Loop orders | njit flags | " + " | ".join(f"N={k}" for k in ns) +
+          f" | GFLOP/s (N={n}) | Time (ms) |",
+          "| :--- | :--- | :--- | " + " | ".join(":---" for _ in ns) + " | :--- | :--- |"]
+    csv_rows = []
+    for name, tree, prog in rows:
+        r = runner.results[prog]
+        g = runner.gflops(prog)
+        status = [r["checks"].get(k, ("-", ""))[0] for k in ns]
+        md.append(f"| {name} | `{loop_orders(tree)}` | {flags_text(prog[1])} | " + " | ".join(status) +
+                  f" | {fmt_num(g, '.2f')} | {fmt_num(r['time_s'] and r['time_s'] * 1e3, '.3f')} |")
+        csv_rows.append((n, name, loop_orders(tree), flags_text(prog[1]), *status,
+                         "" if g is None else g, "" if r["time_s"] is None else r["time_s"]))
+    for name, g, t, ok in refs:
+        md.append(f"| *{name} (hand-written)* | | | " + " | ".join("" for _ in ns) +
+                  f" | {g:.2f} | {t * 1e3:.3f} |")
+    details = [f"- {name}, N={k}: {v[1]}" for name, _, prog in rows
+               for k, v in runner.results[prog]["checks"].items() if v[1]]
+    if details:
+        md += ["", "Details:", ""] + details
+    md += ["", "Loop orders: one entry per top-level nest; * = prange loop. "
+               f"GFLOP/s only where the bounds-checked run at N={n} passed."]
+    return md, csv_rows
+
+
+def report_smart(n, jobs):
+    banner("SmartScheduler on GEMVER", n)
+    sched, tree, log = run_smart(GEMVER_SRC)
+    plan_md = plan_log_lines("SmartScheduler on GEMVER", sched, tree)
+    print("\n".join(plan_md) + "\n")
+    # - Comparison points: the ablation without fusion, the best provided-pass schedule from
+    #   `search`, and upstream's default scheduler (with @swiftpack's flags)
+    nf_sched, nf_tree, _ = run_smart(GEMVER_SRC, fuse=False)
+    par_tree, _ = run_plan([(LoopParallelism, {"loop_var": "i"})])
+    default_tree, _ = run_plan(AutoTileAndParallelizeScheduler().schedule(None))
+    rows = [("SmartScheduler", tree, (ast.unparse(tree), flags_key(smart_flags(tree)))),
+            ("SmartScheduler, no fusion (ablation)", nf_tree,
+             (ast.unparse(nf_tree), flags_key(smart_flags(nf_tree)))),
+            ("parallel i (best schedule of `search`)", par_tree, (ast.unparse(par_tree), flags_key(UPSTREAM_FLAGS))),
+            ("Default scheduler (upstream)", default_tree,
+             (ast.unparse(default_tree), flags_key(UPSTREAM_FLAGS)))]
+    runner = Runner(n, jobs)
+    print(f"Checking {len(rows)} programs with bounds checking...")
+    runner.check_all([r[2] for r in rows])
+    print("Timing...")
+    runner.time_all([r[2] for r in rows])
+    refs = time_reference(n, rows=(("1_numba_naive", bench.gemver_numba_1),
+                                   ("3_fastmath_ij_ji_ij", bench.gemver_opt_flags_3),
+                                   ("11_fused_fastmath", bench.gemver_fused_11),
+                                   ("12_fused_parallel", bench.gemver_fused_parallel_12)))
+    table, csv_rows = comparison(n, runner, rows, refs)
+    print("\n".join(table))
+    # - The plan log has no timings: it is the same on every machine, so it goes with the report
+    os.makedirs(IMAGES_DIR, exist_ok=True)
+    plan_path = os.path.join(IMAGES_DIR, "smart_plan_gemver.txt")
+    with open(plan_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(plan_md + ["", "## Ablation: fuse=False", ""] + nf_sched.decisions) + "\n")
+    print(f"\nPlan log written to {plan_path}")
+    md = plan_md + ["", f"## Correctness and speed (N = {n}, {cpu_name()})", ""] + table
+    write_outputs(os.path.join(RESULTS_DIR, f"automation_smart_N{n}"), "\n".join(md),
+                  ("n", "program", "loop_orders", "flags", *[f"n{k}" for k in runner.ns], "gflops", "time_s"),
+                  csv_rows)
+
+
+def report_matmul(n, jobs):
+    print(f"\nSmartScheduler vs upstream's default scheduler on matmul (N = {n})")
+    print(f"CPU: {cpu_name()} (laptop timings are only indicative)")
+    if n % 32:
+        print(f"Note: N % 32 = {n % 32}: the default scheduler's LoopUnrolling j by 32 has no remainder loop, "
+              f"so it is expected to be OOB at N = {n} (and is then not timed).")
+    sched, tree, log = run_smart(MATMUL_SRC)
+    plan_md = plan_log_lines("SmartScheduler on matmul (the professor's kernel, with B_in)", sched, tree)
+    print("\n".join(plan_md) + "\n")
+    none_tree, _ = run_plan([], MATMUL_SRC)
+    default_tree, default_steps = run_plan(AutoTileAndParallelizeScheduler().schedule(None), MATMUL_SRC)
+    print("Default scheduler steps: " + steps_text(default_steps) + "\n")
+    rows = [("none (ijk)", none_tree, (ast.unparse(none_tree), flags_key(UPSTREAM_FLAGS))),
+            ("Default scheduler (upstream)", default_tree,
+             (ast.unparse(default_tree), flags_key(UPSTREAM_FLAGS))),
+            ("SmartScheduler", tree, (ast.unparse(tree), flags_key(smart_flags(tree))))]
+    runner = Runner(n, jobs, kernel="matmul")
+    print(f"Checking {len(rows)} programs with bounds checking (N = {', '.join(map(str, runner.ns))})...")
+    runner.check_all([r[2] for r in rows])
+    print("Timing...")
+    runner.time_all([r[2] for r in rows])
+    table, csv_rows = comparison(n, runner, rows, [])
+    print("\n".join(table))
+    os.makedirs(IMAGES_DIR, exist_ok=True)
+    plan_path = os.path.join(IMAGES_DIR, "smart_plan_matmul.txt")
+    with open(plan_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(plan_md + ["", "## Upstream's default scheduler on the same kernel", "",
+                                       steps_text(default_steps)]) + "\n")
+    print(f"\nPlan log written to {plan_path}")
+    md = plan_md + ["", f"## Correctness and speed (N = {n}, {cpu_name()})", ""] + table
+    write_outputs(os.path.join(RESULTS_DIR, f"automation_matmul_N{n}"), "\n".join(md),
+                  ("n", "program", "loop_orders", "flags", *[f"n{k}" for k in runner.ns], "gflops", "time_s"),
+                  csv_rows)
+
+
+# ---------------------------------------------------------
 # Mode "graphs": figures for the report (doc/benchmarks/gemver_images/)
 # ---------------------------------------------------------
 RELATION_TEXT = {
@@ -671,7 +856,7 @@ def report_ir(n):
 # ---------------------------------------------------------
 # Command line
 # ---------------------------------------------------------
-MODES = ("passes", "search", "graphs", "ir")
+MODES = ("passes", "search", "graphs", "ir", "smart", "matmul")
 
 
 def parse_args(argv):
@@ -709,3 +894,7 @@ if __name__ == "__main__":
             report_graphs()
         elif mode == "ir":
             report_ir(N_input)
+        elif mode == "smart":
+            report_smart(N_input, jobs)
+        elif mode == "matmul":
+            report_matmul(N_input, jobs)

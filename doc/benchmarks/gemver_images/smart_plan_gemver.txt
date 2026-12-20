@@ -1,0 +1,56 @@
+# SmartScheduler on GEMVER
+
+## Decisions (one line per rule, with the reason)
+
+[Smart] nest 0 (ij, writes A): keep ij (A[i, j] has j in the last dimension)
+[Smart] nest 1 (ij, writes x): A[j, i] has i in the last dimension -> make i innermost: ij -> ji by exchange (i, j)
+[Smart] nest 3 (ij, writes w): keep ij (A[i, j] has j in the last dimension)
+[Smart] nest 0 (ij, writes A) + nest 1 (ji, writes x): fuse at depth 2, shared A is read once (every shared element is touched by b at the same or a later fused iteration)
+[Smart] nest 0 (ij, writes A, x) + nest 1 (i, writes x): no fusion (x[j] / x[i]: j is not a fused loop, so one fused iteration touches all of the j range)
+[Smart] nest 1 (i, writes x) + nest 2 (ij, writes w): no fusion (x[i] / x[j]: j is not a fused loop, so one fused iteration touches all of the j range)
+[Smart] nest 0 (ij, writes A, x): serial, outer loop i carries x; an inner prange would fork/join once per row
+[Smart] nest 1 (i, writes x): serial, only vectors (too little work for a prange)
+[Smart] nest 2 (ij, writes w): prange over i (outer loop, carries no dependence; its iterations are independent)
+[Smart] no AST unrolling: LLVM already unrolls and vectorizes the stride-1 inner loop (and LoopUnrolling has no remainder loop)
+[Smart] LocalValueNumbering last: the loop analysis above ran on the clean code
+
+## Plan (4 steps, all APPLIED by upstream's TransformationPipeline)
+
+1. LoopExchange on nest 1 (i, j)
+2. LoopFusion of nests 0 + 1 at depth 2
+3. LoopParallelism on nest 2 (i)
+4. LocalValueNumbering
+
+## Transformed code
+
+```python
+def gemver(alpha, beta, A, u1, v1, u2, v2, w, x, y, z):
+    __swiftpack_lvn_0 = A.shape[0]
+    n = __swiftpack_lvn_0
+    for i in range(n):
+        for j in range(n):
+            __swiftpack_lvn_1 = A[i, j] + u1[i] * v1[j] + u2[i] * v2[j]
+            A[i, j] = __swiftpack_lvn_1
+            __swiftpack_lvn_2 = x[j] + beta * A[i, j] * y[i]
+            x[j] = __swiftpack_lvn_2
+    for i in range(n):
+        __swiftpack_lvn_3 = x[i] + z[i]
+        x[i] = __swiftpack_lvn_3
+    for i in prange(n):
+        for j in range(n):
+            __swiftpack_lvn_4 = w[i] + alpha * A[i, j] * x[j]
+            w[i] = __swiftpack_lvn_4
+```
+
+## Ablation: fuse=False
+
+[Smart] nest 0 (ij, writes A): keep ij (A[i, j] has j in the last dimension)
+[Smart] nest 1 (ij, writes x): A[j, i] has i in the last dimension -> make i innermost: ij -> ji by exchange (i, j)
+[Smart] nest 3 (ij, writes w): keep ij (A[i, j] has j in the last dimension)
+[Smart] fusion turned off (fuse=False)
+[Smart] nest 0 (ij, writes A): prange over i (outer loop, carries no dependence; its iterations are independent)
+[Smart] nest 1 (ji, writes x): serial, outer loop j carries x; an inner prange would fork/join once per row
+[Smart] nest 2 (i, writes x): serial, only vectors (too little work for a prange)
+[Smart] nest 3 (ij, writes w): prange over i (outer loop, carries no dependence; its iterations are independent)
+[Smart] no AST unrolling: LLVM already unrolls and vectorizes the stride-1 inner loop (and LoopUnrolling has no remainder loop)
+[Smart] LocalValueNumbering last: the loop analysis above ran on the clean code
