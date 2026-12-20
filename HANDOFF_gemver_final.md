@@ -290,6 +290,15 @@ Generality checks (short table in the report):
 - *(If time allows)* one or two related PolyBench kernels from `ECE752-polybench-python`
   (`mvt`, `atax`, `bicg`): correct, plus the plan it picked.
 
+**Tie it to the presentation's search space.** The existing `random` mode (7 knobs: loop order,
+fastmath, parallel loop, threads, panel width, rows per step, fusion; 36,864 points, 700 legal
+programs) stays as it is: it searches our hand-written building blocks, and the report keeps it
+(condensed). Map the SmartScheduler's plan onto those 7 knobs (e.g. GEMVER: `ij ji ij`, fastmath on,
+fusion S1+S2 by rows, rows per step 1, parallel S4 outer, threads = default) and report where its
+program ranks among the 700 timed programs and its share of the best (19.7 GFLOP/s in the Nov run).
+Also note which of its decisions match the legality rules the random search used (they should:
+same dependence reasoning, now derived from the code instead of written by hand).
+
 Add mode **`smart`** to `gemver_automation.py`: print the plan with reasons, the transformed source
 (`ast.unparse`), correctness at N = 129 and N = 512, and time at N.
 
