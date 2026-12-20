@@ -3,6 +3,10 @@
 Give this whole file to Claude Code on Bart's Linux laptop, opened in the `ECE752-swiftpack` repo.
 It is self-contained. **Delete this file before opening the upstream pull request** (Task 7).
 
+Revised Dec 19 after a review of this plan against the code on the branch (upstream `main` has
+not changed since the Nov 9 merge). The corrections are folded into the sections below; facts
+checked by running code say "verified".
+
 ---
 
 ## 0. Context
@@ -15,6 +19,9 @@ It is self-contained. **Delete this file before opening the upstream pull reques
   `doc/benchmarks/matmul.md` (Part 1: code optimization, Part 2: automation), sent as a PR to
   `SwiftWare-Lab/swiftpack`. Not an IEEE paper. The professor merges the best reports.
 - Deadline: aim for **Dec 24**. He accepts anything before Dec 31, not in the new year.
+  Order of work: Setup → Task 2 (nest, deps, fusion, unroll) → Task 1 (passes, graphs, ir) →
+  Task 3 → Task 4 → Task 5. If time runs short, cut first the `search` mode (Task 1.2), then
+  the unroll-and-jam stretch.
 - What the professor asked for in the report (lecture + notes):
   1. Be better than the `matmul.md` template, same order; tables instead of images are fine; roofline.
   2. Part 2, automation: "use the provided transformations; if those don't work, make your own;
@@ -72,14 +79,18 @@ Rules:
 
 ## 2. Setup on the laptop
 
-```bash
-git clone https://github.com/bartkw12/ECE752-swiftpack.git
-cd ECE752-swiftpack
-git checkout -b gemver-final origin/claude/project-thread-usoz70
-git push -u origin gemver-final            # work and push here from now on
+The laptop already has the repo in `/home/bart/ECE 752/gemver/ECE752-swiftpack`. The branch
+`gemver-final` was created on Dec 19 from `origin/claude/project-thread-usoz70` and holds this
+revised file. The path contains a space: always quote it, and in scripts pass subprocess
+arguments as lists, never as one shell string.
 
-python3 -m venv .venv && source .venv/bin/activate
-pip install -e . && pip install -r requirements.txt threadpoolctl
+```bash
+cd "/home/bart/ECE 752/gemver/ECE752-swiftpack"
+git fetch origin && git checkout gemver-final && git pull   # work and push here from now on
+# (fresh machine: git clone https://github.com/bartkw12/ECE752-swiftpack.git && git checkout gemver-final)
+
+source .venv/bin/activate                  # existing venv: has numba, numpy, scipy, matplotlib
+pip install -e . && pip install -r requirements.txt threadpoolctl   # adds networkx, graphviz, pytest
 sudo apt install graphviz                  # the `dot` binary, needed by cfg.py rendering
 
 python -m pytest -q test/test_ddg.py test/test_cfg.py
@@ -88,9 +99,13 @@ python benchmarks/gemver_numba_bench.py 64 /tmp/g64.png    # all rows should say
 
 Known upstream test failures (not ours): `test_war_dependency` and
 `test_array_subscript_dependencies` fail because `ddg.py` never creates WAR edges. The two
-`test_cfg.py` tests fail if the graphviz `dot` binary is missing. Don't run the full
-`test_matmul_transformer.py` (500 schedules) on every change. Run it once at the end of Task 3 to
-show his matmul path is untouched.
+`test_cfg.py` tests fail if the graphviz `dot` binary is missing.
+
+**`test/test_matmul_transformer.py` is vacuous (verified).** Its kernel reads `B[k, j]`, but the
+parameter is `B_in`. `@swiftpack` re-runs the source with `fn.__globals__` only, so the test's
+local `B` is gone and every schedule raises a Numba `TypingError` (untyped global `B`). The test
+swallows it (`except Exception: pass`), so all 500 schedules "pass" without running. Don't use it
+as evidence for anything. Our own matmul test (Task 3) replaces it, and Task 6 reports it.
 
 ---
 
@@ -123,18 +138,67 @@ Root causes:
 4. There is **no loop fusion pass** (`loop_transformations.md`: "Loop fusion: TODO"). Fusion is
    GEMVER's biggest structural gain (4 → 3 passes over A: Baselines 11, 17b, 12).
 5. The scheduler is a **fixed list tuned for matmul**. It never inspects the code.
+6. `LoopExchange.apply` swaps only the loop **variable names**, not the `range(...)` bounds. It
+   is correct only when both loops have identical ranges that don't depend on each other. That
+   holds for GEMVER and his matmul (all `range(n)`), but not for `range(A.shape[0])` vs
+   `range(B.shape[1])`, or for a tile loop.
+7. `LoopTiling` only **strip-mines**: `for i_tile: for i in tile:` visits the same iterations in
+   the same order, so it cannot improve locality on its own. `loop_transformations.md` says tiling
+   "combin[es] strip-mining and loop permutation", but no pass does the permutation, and
+   `LoopExchange` can't move a tile loop (6). `LoopUnrolling` substitutes `var + k` and ignores
+   the step.
 
 Also checked: LVN on a fused S1+S2 body stays correct (it keys whole right-hand sides, so it does
-not reuse a stale `A[r, c]`). Keep verifying after every pass anyway.
+not reuse a stale `A[r, c]`). Its expression table is never invalidated on stores, so it is only
+safe while the right-hand sides in a block are distinct (true for GEMVER, also after
+unroll-and-jam). Keep verifying after every pass anyway.
+
+Verified in the Dec 19 review (scratch probes, Numba 0.67):
+
+- **`OnNest` works with his passes unchanged.** Each GEMVER nest wrapped alone in an
+  `ast.Module` and checked with his passes:
+
+  | Nest | `LoopExchange (i,j)` | `LoopParallelism i` | `LoopParallelism j` |
+  | :--- | :--- | :--- | :--- |
+  | 0 (S1) | legal | legal | legal |
+  | 1 (S2) | legal | legal | illegal |
+  | 2 (S3) | illegal | legal | illegal |
+  | 3 (S4) | legal | legal | illegal |
+
+  Exchange nest 1, then fuse nests 0+1 at depth 2: exactly Baseline 11's loop, correct at
+  N = 37, 129 and 130 with bounds checking.
+- The default scheduler at N = 129: `IndexError` with `NUMBA_BOUNDSCHECK=1`; without it the
+  process aborts ("double free or corruption", exit 134).
+- **Bounds checking inside a `prange` body raises `SystemError`** ("returned a result with an
+  exception set"), not `IndexError`.
+- The pipeline prints **APPLIED even when nothing changed**: `LoopUnrolling` after
+  `LoopParallelism` on the same loop does nothing (it only matches `range`, not `prange`).
+- The other order (unroll, then parallelize the same loop) does not compile: "Only constant step
+  size of 1 is supported for prange".
+- Baseline 16 ≈ Baseline 11 (LLVM hoists `u1[i]`, `beta*y[i]` by itself) and Baseline 14 (scalar
+  accumulators give nothing). So the SmartScheduler's un-hoisted AST output can still reach
+  Baseline 11. Say this in the report.
 
 Watch-outs:
 
 - `@swiftpack` uses `inspect.getsource`, so kernels must be defined at module level in a `.py` file.
 - `swiftpack(..., **njit_kwargs)`: passing any njit kwarg **replaces** the default
   `{"parallel": True, "fastmath": True}`. Pass both explicitly.
+- `SwiftPackCompiler` fixes `njit_kwargs` when the decorator runs, **before** `schedule()` is
+  called. A scheduler can't choose the njit flags through `@swiftpack`: use `smart/compile.py`
+  (Task 2).
 - For every correctness run use `NUMBA_BOUNDSCHECK=1` (or `njit(boundscheck=True)`) so an
-  out-of-bounds write raises `IndexError` instead of corrupting memory, and run each schedule in a
-  **subprocess** so one crash doesn't kill the whole search.
+  out-of-bounds access raises instead of corrupting memory, and run each schedule in a
+  **subprocess** so one crash doesn't kill the whole search. **Any exception or non-zero exit
+  counts as a failure** (`IndexError` in serial code, `SystemError` inside `prange`, a signal
+  when memory is already corrupted). Never time with bounds checking on.
+- Import order in `gemver_automation.py`: first `matplotlib.use("Agg")` (ddg.py and the bench
+  import pyplot when they load; the bench picks Agg only if argv has a `.png` path). Then
+  `import gemver_numba_bench` **before** numpy, scipy and swiftpack, so its BLAS thread pins are
+  set before NumPy loads OpenBLAS (otherwise 18_blas runs multi-threaded in `eval`).
+- Generated kernels must keep the exact signature `(alpha, beta, A, u1, v1, u2, v2, w, x, y, z)`:
+  `check_and_time_warm` hard-codes it. Use `initialize_gemver` data, not the random inputs of
+  Appendix A.
 
 ---
 
@@ -147,15 +211,30 @@ New script **`benchmarks/gemver_automation.py`**. Don't name it `*_bench.py`, be
 The input kernel is the plain PolyBench loop nest (same loops as Baseline 1), written once at
 module level. Modes (same CLI style as the bench file: `N` then a mode word):
 
+How every mode runs a schedule (shared helpers):
+
+- The parent process does all the AST work: it runs the pipeline (stdout captured), and after
+  each step compares `ast.dump` before and after. A step that changed nothing is logged
+  **APPLIED (no change)**, not APPLIED.
+- Programs with the same `ast.unparse` text are run once.
+- A child process (`sys.executable`, argument list) gets only the source text and the njit flags.
+  It compiles with `NUMBA_BOUNDSCHECK=1` and checks N = 129 and N = 512. A second child, without
+  bounds checking, times PASS programs at N with `check_and_time_warm`. No classes need pickling.
+- Outcomes: **PASS**; **WRONG** (NumPy check fails); **OOB** (any exception under bounds
+  checking); **CRASH** (killed by a signal); **COMPILE-ERROR** (e.g. a `prange` with step 4).
+  A schedule counts as "illegal" when at least one of its steps was skipped as ILLEGAL.
+
 1. `passes`: each provided pass alone, plus the default scheduler. Record the pipeline log
-   (APPLIED / ILLEGAL per step), correctness at N = 129 and N = 512 with bounds checking in a
-   subprocess (PASS / FAIL / CRASH), then warm time at N (only for PASS). Output: Markdown table
-   and CSV in `results/`.
+   (APPLIED / APPLIED (no change) / ILLEGAL per step), the outcome at N = 129 and N = 512, then
+   warm time at N (only for PASS). Output: Markdown table and CSV in `results/`.
 2. `search`: a combinatorial search over the **provided** passes only, in the style of
    `test/test_matmul_transformer.py::CombinatorialScheduler`. Dimensions: exchange {none, (i,j)}
-   x tile {none, i, j} x tile size {16, 32, 64} x parallel {none, i, j} x unroll {none, (i,4),
-   (j,4)} x LVN {on, off}. Report how many are illegal, wrong or crash, and the best legal and
-   correct one. This gives the "best `@swiftpack` with his passes" number.
+   x tile {none, i/16, i/32, i/64, j/16, j/32, j/64} x parallel {none, i, j} x unroll {none,
+   (i,4), (j,4)} x LVN {on, off} = **252 schedules** ("tile none" has no size). Fixed pass order:
+   LVN, exchange, tile, unroll, parallel. Report how many are illegal and each outcome class, how
+   many distinct programs there were, and the best PASS one. This gives the "best `@swiftpack`
+   with his passes" number. Run the children in a process pool: one child costs about 0.6 s of
+   imports plus 1–4 s of compiling (laptop).
 3. `graphs`: figures for the report, forced into `doc/benchmarks/gemver_images/`:
    - `gemver_ddg_upstream.png`: `swiftpack.ddg.visualize_ddg` on GEMVER. Point out the missing
      S1 → S2 and S3 → S4 edges.
@@ -165,14 +244,21 @@ module level. Modes (same CLI style as the bench file: `N` then a mode word):
      S3 → S4 on `x` (S4 needs all of x: blocks fusion), S1 → S4 on `A`, self-edges for the `x` and
      `w` sums (carried by the inner loop: why that loop can't be parallel). Draw it with graphviz.
    - `gemver_cfg.png`: `swiftpack.cfg.ast_to_cfg_dict` + `render_cfg_from_dict` on GEMVER (one
-     figure is enough).
-4. `ir`: LLVM IR vs assembly for `gemver_opt_flags_3` (fastmath). Use `fn.inspect_llvm()` and
-   `fn.inspect_asm()` for the compiled signature and extract the S4 inner loop. Look for
+     figure is enough). `render_cfg_from_dict` always renders a **PDF** and writes `.dot` and
+     `.pdf` next to its `output_filename`: give it a path in `results/`, then render the Digraph
+     it returns again with `format="png"` into `gemver_images/`.
+   - Figure locations: benchmark plots stay in `doc/` as now (run_bench.sh style, linked from
+     the report as `../gemver_*.png`). Report-only figures (DDG, CFG, IR excerpt) go to
+     `doc/benchmarks/gemver_images/`.
+4. `ir`: LLVM IR vs assembly for the S4 loop. Compile S4 on its own instead of searching the
+   whole kernel's IR: `rejit(_stage4_ij, fastmath=True)` (Baseline 3's S4) and the plain
+   `_stage4_ij` (Baseline 1's S4, no fastmath). Both helpers are already in the bench file. Use
+   `fn.inspect_llvm()` and `fn.inspect_asm()` for the compiled signature. Look for
    `fadd fast <4 x double>`, `fmul fast <4 x double>` or `@llvm.fma.v4f64` in the IR, and
    `vfmadd231pd ... ymm` in the asm. **Report what is actually there.** If the IR shows separate
    `fmul fast` and `fadd fast` and the asm shows `vfmadd231pd`, say that the backend fused them
-   (fastmath allows contraction). Do the same for `gemver_numba_1` (no fastmath): expect a scalar
-   `fadd double` chain. Write a short excerpt (10–20 lines each) to
+   (fastmath allows contraction). For the no-fastmath version expect a scalar `fadd double`
+   chain. Write a short excerpt (10–20 lines each) to
    `doc/benchmarks/gemver_images/gemver_ir_excerpt.txt` for the report.
 
 Done when: the `passes` table, the `search` summary, the three figures and the IR excerpt are
@@ -185,6 +271,13 @@ committed.
 All classes subclass `swiftpack.transformation.Transformation` (`check_legality(tree, **kw)` and
 `apply(tree, **kw)`) so they run in his `TransformationPipeline` unchanged.
 
+0. **Package files.**
+   - `smart/__init__.py`: needed, or setuptools' `find` (in `pyproject.toml`) skips `smart/`.
+   - **`compile.py`**: `smart_compile(src_or_tree, scheduler, boundscheck=False)`. It runs the
+     pipeline, then sets `parallel = any prange in the tree`, then
+     `njit(fastmath=True, parallel=parallel, boundscheck=...)`. It returns the function and the
+     pipeline log. This is how the SmartScheduler's rule 7 takes effect (`@swiftpack` fixes the
+     njit flags before `schedule()` runs). The automation uses it everywhere.
 1. **`nest.py`**: helpers plus the `OnNest` wrapper.
    - `top_level_nests(func_def)` returns the top-level `For` statements of the function body, in
      order (nest 0, 1, 2, ...).
@@ -199,12 +292,25 @@ All classes subclass `swiftpack.transformation.Transformation` (`check_legality(
    - Collect every array access in a nest: array name, read or write, and the subscript tuple,
      with each dimension parsed as an affine form `var + const` (`var` a loop variable, or
      loop-invariant). Anything else is "unknown", and the analysis is then conservative.
+   - Also handle: `AugAssign` (matmul's `C[i, j] += ...`) is a read **and** a write of its
+     target. Chained subscripts `C[i][j]` (his tests use them): parse them as `C[i, j]`, or mark
+     them unknown. A **scalar** assigned inside the nest is carried by every enclosing loop
+     (conservative; there are none in PolyBench GEMVER).
    - `carried_loops(nest)`: for each write, a loop whose variable does not appear in the write's
      subscripts carries a dependence (a reduction or output dependence, e.g. `x[i]` inside loop
      `j`). Pairs of accesses to the same array with `var + c` subscripts give distance vectors.
      Unknown means carried.
+   - Direction vectors of such a write: let M be the loops missing from its subscripts. If
+     |M| = 1, the vector is `<` on that loop and `=` elsewhere: every interchange stays legal,
+     and that loop can't be parallel (`x[i]` in loop `j`; `C[i, j]` in loop `k`). If |M| >= 2,
+     the vectors include `(<, >)` on two loops of M, so swapping those two is illegal under this
+     strict test.
    - `can_interchange(nest, order)`: legal iff no distance or direction vector becomes
-     lexicographically negative after the permutation.
+     lexicographically negative after the permutation, **and** the nest is structurally safe for
+     his `LoopExchange` (root cause 6): perfectly nested, the swapped loops' `range(...)` are
+     identical (`ast.dump`), and an inner range does not use an outer loop variable. Otherwise
+     refuse. A 3-level permutation is a sequence of **adjacent** swaps (his exchanger needs l1's
+     body to be exactly one `For` over l2). Check every intermediate step.
    - `can_fuse(nest_a, nest_b, depth)`: see the spec in item 3.
    - `stage_graph(func)`: the stage-level dependence graph used for the `gemver_ddg.png` figure.
 3. **`loop_fusion.py`**: `LoopFusion(Transformation)`, kwargs `nests=(k, k+1)` and `depth` (1 = fuse
@@ -212,17 +318,24 @@ All classes subclass `swiftpack.transformation.Transformation` (`check_legality(
    - Structural checks: the two nests are adjacent; at each fused level the `range(...)` arguments
      are identical (compare with `ast.dump`); for `depth = 2` both nests are perfectly nested.
    - **Legality spec.** Map nest b's loop variables to nest a's by position (outer to outer,
-     inner to inner) up to `depth`. For every pair of accesses (s in a, t in b) to the same array,
-     where at least one is a write:
-     - If every subscript dimension of s and t is `same fused var + const`, the element touched by a
-       at fused iteration I is touched by b at iteration I + d. **Legal iff d is lexicographically
-       >= 0** (b never touches it before a has).
-     - If a dimension of s or t uses a variable that is not fused (an inner loop beyond `depth`),
-       the access spans many fused iterations: direction unknown, so **illegal** (unless both
-       accesses are reads).
-     - If dimensions pair different vars (`A[i, j]` vs `A[j, i]` after renaming), some pairs meet
-       at a negative distance, so **illegal**.
-     - Anything unknown: **illegal**.
+     inner to inner) up to `depth`; call the fused levels L1 (outer) to Ld. For every pair of
+     accesses (s in a, t in b) to the same array, where at least one is a write:
+     - Every subscript dimension of s and t must be `fused var + const`, with the **same** var
+       in s and t at that dimension (`A[r, c]` vs `A[r - 1, c]`). Otherwise **illegal**:
+       - a dimension uses a variable that is not fused (an inner loop beyond `depth`): the
+         access spans many fused iterations;
+       - dimensions pair different vars (`A[i, j]` vs `A[j, i]` after renaming): some pairs
+         meet at a negative distance;
+       - the same var appears in two dimensions, or anything is unknown.
+     - Give **each fused level** a direction. If Lk appears as `Lk + cs` in s and `Lk + ct` in t,
+       b touches the element at Lk + d with d = cs - ct: `<` if d > 0, `=` if d = 0, `>` if
+       d < 0. If Lk appears in **neither** access, the element is touched at every value of Lk:
+       `*`. Never treat a missing level as distance 0.
+     - Scan the levels from outer to inner. **Legal** if the first level that is not `=` is
+       `<`, or if all are `=` (a's body runs before b's in the same fused iteration).
+       **Illegal** if that level is `>` or `*`.
+     - Scalars: a scalar written in one nest and used in the other is **illegal** (LVN runs
+       last, so its temporaries never appear here).
    - Expected on GEMVER (unit tests in `test/test_smart_fusion.py`, a new file):
      - S1 (`ij`) + S2 **after** exchanging S2 to `ji`: legal at depth 2 (S2 reads `A[j, i]`, which
        becomes `A[r, c]`, the same element S1 wrote, d = 0). Result = Baseline 11's loop.
@@ -230,11 +343,28 @@ All classes subclass `swiftpack.transformation.Transformation` (`check_legality(
      - S2 or S3 + S4: illegal (S4 row i reads every `x[j]`).
      - S2 (`ji`) + S3 at depth 1: illegal under this strict test (S3 reads `x[r]` while S2 keeps
        adding to it in later rows). Mention in the report that a reduction-aware test could allow it.
+     - S2 (`ji`) + S4 at depth 2 (as a direct `can_fuse` call): illegal. Both touch `x[C]`, and
+       level R is in neither access, so it is `*`. This test catches the "missing level = 0" bug.
+     - Not GEMVER: a row sum `for r: for c: x[r] = x[r] + A[r, c]`, then a nest that reads `x[r]`
+       in its inner loop: illegal at depth 2 (`=`, `*`), legal at depth 1 (`=`).
    - `apply`: rename b's fused variables to a's in b's body, then concatenate the bodies at the
-     fused level.
+     fused level. Rename **all variables at once** with one mapping (S2 after the exchange needs
+     the swap `{j: i, i: j}`). Renaming one after the other turns S2 into
+     `x[j] = x[j] + beta * A[j, j] * y[j]` (verified). `check_legality` refuses the fusion if
+     b's body uses one of a's loop-variable names as a free variable.
 4. **`loop_unroll_safe.py`**: `UnrollWithRemainder(Transformation)`, same kwargs as his
    `LoopUnrolling` plus `nest`. Main loop up to `stop - (stop - start) % factor`, then a remainder
    loop with the original body. This fixes root cause 2 (test N = 129, 130 with bounds checking).
+   - Write the main loop's end as `stop - max(stop - start, 0) % factor`. Python's `%` is never
+     negative, so without the `max` an empty loop (stop < start) still gets a remainder that
+     runs.
+   - Only constant step 1 (`check_legality` refuses other steps): his unroller substitutes
+     `var + k` and ignores the step.
+   - Reuse his `LoopUnrolling.apply` for the main loop (a copy with the shortened range); only
+     the remainder loop is ours. This still "uses the provided transformations".
+   - On a top-level loop the remainder adds a new top-level `For`, so later nest numbers shift.
+     On an inner loop it makes the nest imperfect, so do any exchange or fusion before
+     unrolling.
 5. *(Stretch, only if Tasks 1–4 are done by the end of Dec 21.)* **`unroll_and_jam.py`**:
    `UnrollAndJam(nest, factor)` with a remainder. Unroll the outer loop and jam the copies into
    the inner loop body (Baseline 17's idea). Legal iff no dependence has direction `(<, >)`.
@@ -252,14 +382,21 @@ code (nest numbers change after fusion). It returns the plan for his pipeline, w
 legality before each step. It prints one line per decision with the reason, for the report, e.g.
 `[Smart] nest 1 (S2): A[j, i] has i in the last dimension -> make i innermost: exchange (i, j)`.
 
+- The plan's nest numbers are right only if the pipeline applies every step exactly as planned.
+  The `smart` mode and the tests **assert that every step was APPLIED**, and fail loudly
+  otherwise.
+- Call his `check_legality` methods inside `contextlib.redirect_stdout`: `LoopParallelism`
+  prints every DDG edge.
+
 Rules, in this order:
 
 1. **Loop order (stride-1 innermost).** Arrays are row-major (C order), so the loop variable in an
    access's last subscript dimension should be the innermost loop. For each nest, score each legal
    permutation by the accesses to arrays with 2 or more dimensions that become stride-1 (vectors
-   count much less). Pick the best. Ties: keep the original, or prefer the order whose outermost
-   loop carries no dependence. Check legality with `deps.can_interchange` **and** his
-   `LoopExchange.check_legality` via `OnNest`.
+   count much less). Pick the best. Ties: first prefer an order whose outermost loop carries no
+   dependence (matmul: `ikj` over `kij`), then the order closest to the original. Check legality
+   with `deps.can_interchange` (including its structural checks) **and** his
+   `LoopExchange.check_legality` via `OnNest`, for each adjacent swap.
 2. **Fusion.** Greedily, left to right: fuse adjacent nests when `can_fuse` holds and both walk
    their shared 2-D array in the same order. On GEMVER: S1 + S2 fused; S3 and S4 not.
 3. **Parallelism.** Per nest, parallelize the **outermost** loop that carries no dependence
@@ -268,15 +405,23 @@ Rules, in this order:
    9.79 GFLOP/s serial). Skip 1-D nests that touch only vectors (too little work). On GEMVER the
    fused S1 + S2 stays serial (its outer loop carries the `x` sum; privatization is future work)
    and S4 gets `prange` over `i`.
-4. **Tiling only with reuse.** Tile only if some array with 2 or more dimensions has temporal reuse
-   inside the nest (a loop variable absent from its subscripts, as `A[i, k]` across `j` in matmul)
-   and the nest's data is larger than L2. GEMVER: no reuse, so no tiling (matches Baselines 5–9).
+4. **Tiling: detect reuse, log it, skip it** (decided Dec 19). Detect temporal reuse of an array
+   with 2 or more dimensions inside the nest (a loop variable absent from its subscripts, as
+   `A[i, k]` across `j` in matmul) and print it. Don't tile:
+   - his `LoopTiling` only strip-mines (root cause 7), which can't improve locality;
+   - `LoopExchange` can't move a tile loop outward (root cause 6).
+
+   Log for example `[Smart] nest 0: A[i, k] is reused across j, but LoopTiling only strip-mines
+   (same order): no tiling`. GEMVER: no reuse, so nothing to log (matches Baselines 5–9). There is
+   no "larger than L2" test: the schedule is made from the AST, before N is known. Real tiling
+   (strip-mine, plus an interchange that also swaps the ranges) is future work.
 5. **No inner-loop AST unrolling.** LLVM already vectorizes the stride-1 inner loop. Use
    `UnrollWithRemainder` only if a measured test shows a gain. `UnrollAndJam` by 4 on the fused
    nest if the stretch pass exists.
 6. **LVN last.** Run his `LocalValueNumbering` after the loop passes, so the analysis sees clean
    code.
-7. njit flags: `fastmath=True`; `parallel=True` only if the plan contains a `prange`.
+7. njit flags: `fastmath=True`; `parallel=True` only if the plan contains a `prange`. Applied by
+   `smart_compile` (Task 2.0): `@swiftpack` can't do it (see the watch-outs in section 3).
 
 Expected GEMVER plan: exchange nest 1 → fuse nests 0+1 (depth 2) → `prange` on S4's `i` → LVN.
 That is Baseline 11 plus a parallel S4. Expect roughly Baseline 11 or better, well above the
@@ -285,25 +430,41 @@ default scheduler and BLAS (18), below hand-tuned Baseline 12 and 17b.
 Generality checks (short table in the report):
 
 - **matmul** (the professor's kernel): expect `ikj` (C and B stride-1 with `j` inner), `prange`
-  over `i`, tiling considered because of reuse. Must stay correct. Compare with his default
-  scheduler and his best manual number. Don't tune beyond that.
+  over `i`, and the reuse of `A[i, k]` logged with no tiling. Must stay correct: a new
+  `test/test_smart_scheduler.py` runs it with `B_in` (not `B`) and asserts `allclose` at N = 37
+  and 64 with bounds checking. Compare with his default scheduler and his best manual number,
+  both timed on the 5900X (Task 7). Run his default scheduler only at N a multiple of 32: its
+  `LoopUnrolling j by 32` has no remainder and corrupts memory otherwise. Don't tune beyond that.
 - *(If time allows)* one or two related PolyBench kernels from `ECE752-polybench-python`
   (`mvt`, `atax`, `bicg`): correct, plus the plan it picked.
 
 **Tie it to the presentation's search space.** The existing `random` mode (7 knobs: loop order,
 fastmath, parallel loop, threads, panel width, rows per step, fusion; 36,864 points, 700 legal
 programs) stays as it is: it searches our hand-written building blocks, and the report keeps it
-(condensed). Map the SmartScheduler's plan onto those 7 knobs (e.g. GEMVER: `ij ji ij`, fastmath on,
-fusion S1+S2 by rows, rows per step 1, parallel S4 outer, threads = default) and report where its
-program ranks among the 700 timed programs and its share of the best (19.7 GFLOP/s in the Nov run).
-Also note which of its decisions match the legality rules the random search used (they should:
-same dependence reasoning, now derived from the code instead of written by hand).
+(condensed).
+
+The SmartScheduler's program is **not one of the 700**. In that space the `parallel` knob applies
+to the whole program: "S1+S2 fused + parallel outer + S4 ij" builds Baseline 12's privatized
+kernel. There is no "S4 only parallel" value. Comparing with the Nov run would also mix sessions.
+So:
+
+- Task 7 re-runs `random --budget 1000` (all 700 programs) in the same session as `smart`.
+- Report the SmartScheduler program's rank by GFLOP/s among the 700 and its share of the best.
+- Also give its two nearest knob points: `S1+S2, ij ji ij, fastmath, serial, one panel, 1 row/step`
+  (the same program without the `prange`) and the same point with `parallel outer` (Baseline 12's
+  loop).
+- Note which of its decisions match the legality rules the random search used (they should: same
+  dependence reasoning, now derived from the code instead of written by hand).
 
 Add mode **`smart`** to `gemver_automation.py`: print the plan with reasons, the transformed source
-(`ast.unparse`), correctness at N = 129 and N = 512, and time at N.
+(`ast.unparse`), the pipeline log (assert every step APPLIED), correctness at N = 129 and N = 512,
+and time at N. Add mode **`matmul`**: the SmartScheduler and his default scheduler on his matmul
+kernel (module level, `B_in`). Print the plan, correctness, and GFLOP/s at N, which must be a
+multiple of 32 for the default scheduler.
 
-Done when: the SmartScheduler output is correct on GEMVER (odd and even N) and matmul, the plan
-log is saved, and his `test_matmul_transformer.py` still passes (run once).
+Done when: the SmartScheduler output is correct on GEMVER (odd and even N) and matmul
+(`test/test_smart_scheduler.py`), and the plan log is saved. (Don't cite his
+`test_matmul_transformer.py`: it can't fail, see Setup.)
 
 ---
 
@@ -314,7 +475,7 @@ for the report (fills the template's last table):
 
 | Implementation | GFLOP/s | Time (ms) | Abs speedup | Passes over A | Correct |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Best manual (fastest legal baseline except 20; likely 12_fused_parallel) | | | | | |
+| Best manual (fastest PASS Numba baseline, computed; not 10, 18 or 20) | | | | | |
 | `@swiftpack` default scheduler | | | | | |
 | `@swiftpack` best of the provided-pass search (Task 1) | | | | | |
 | `@swiftpack` SmartScheduler | | | | | |
@@ -322,6 +483,13 @@ for the report (fills the template's last table):
 | *Footnote: 20_colmajor (changes the data layout, not a compiler transformation)* | | | | | |
 
 Abs speedup is relative to `0_python_naive`, as in the main table.
+
+- "Best manual" is **computed**, not assumed: the fastest PASS row among the Numba baselines,
+  excluding 10 (NumPy), 18 (BLAS) and 20 (data layout). 19 counts: it doesn't change the layout.
+- Take the `0_python_naive` time from the same session's `results/gemver_results_N<N>.csv`
+  (written by `md` mode). Timing pure Python again at N = 4096 takes minutes.
+- Passes over A: `gemver_passes_over_A` for baselines. For the swiftpack rows, count them from
+  the transformed code: 4 unfused, 3 with S1+S2 fused.
 
 ---
 
@@ -345,7 +513,7 @@ to the slides PDF and the code comments. Keep the `matmul.md` order:
      legality-pruning table and one paragraph.
    - Provided transformations on GEMVER (~400): Task 1 table, written as
      **Description / Legality / Result** per pass (this fills the template's
-     "Transformation 1 / Legality: TODO"). Root causes 1–5 in short bullets.
+     "Transformation 1 / Legality: TODO"). Root causes 1–7 in short bullets.
    - New transformations (~400): `OnNest`, `UnrollWithRemainder`, `LoopFusion` with its legality
      rule and the GEMVER examples (legal after the exchange, illegal before).
    - Scheduler (~400): what upstream's scheduler does and why it fails on GEMVER (the N = 129
@@ -353,7 +521,8 @@ to the slides PDF and the code comments. Keep the `matmul.md` order:
    - Performance evaluation (~150): Task 4 table and two or three sentences on the gap to the best
      manual version (privatization and unroll-and-jam are what it lacks).
 4. **Limitations and future work** (~150): privatization for the fused parallel loop,
-   reduction-aware fusion (S2 + S3, column panels), autotuning, an upstream DDG fix.
+   reduction-aware fusion (S2 + S3, column panels), real tiling (strip-mine plus an interchange
+   that also swaps the ranges), autotuning, an upstream DDG fix.
 5. **How to reproduce**: the commands from Task 7.
 
 Use the existing 5900X numbers as placeholders and mark every number that Task 7 must refresh with
@@ -377,6 +546,18 @@ each with a minimal code snippet:
 2. `ddg.py` matches array accesses by subscript text: misses `A[i, j]` → `A[j, i]` dependences,
    merges separate nests that reuse loop names, and has no WAR edges (two of its own tests fail).
 3. Passes select loops by name across the whole function. Suggest a nest selector like `OnNest`.
+4. `test/test_matmul_transformer.py` can never fail: the kernel reads `B` instead of `B_in`, so
+   every schedule raises a Numba `TypingError`, and `except Exception: pass` hides it. Suggest
+   `B_in`, and catching only the expected exceptions.
+5. `LoopExchange.apply` swaps the loop variable names but not the `range(...)` bounds: wrong
+   code when the two ranges differ (snippet: `range(A.shape[0])` / `range(B.shape[1])`).
+6. `LoopTiling` only strip-mines, so the iteration order doesn't change. The doc says tiling
+   combines strip-mining and loop permutation.
+7. Smaller ones, in one issue:
+   - The pipeline prints APPLIED when a pass changed nothing (`LoopUnrolling` on a `prange`
+     loop).
+   - `LoopUnrolling` ignores the step (`var + k` instead of `var + k * step`).
+   - `LoopParallelism.check_legality` always prints every DDG edge.
 
 Each issue should end with the footer
 `Generated by [Claude Code](https://claude.ai/code)` under a `---` line, since the text is drafted
@@ -394,7 +575,10 @@ python benchmarks/gemver_numba_bench.py 512 md
 python benchmarks/gemver_numba_bench.py 4096 breakdown
 python benchmarks/gemver_numba_bench.py scale
 python benchmarks/gemver_numba_bench.py 512 asm
+python benchmarks/gemver_numba_bench.py 4096 random --budget 1000   # all 700 programs (~9 min); ranks the SmartScheduler
 python demos/run_roofline.py benchmarks/gemver_numba_bench.py --n 4096 --all
+python benchmarks/matmul_numba_bench.py 512 results/matmul_512.png  # his best manual matmul number on this machine
+python benchmarks/gemver_automation.py 512 matmul                   # SmartScheduler vs his default scheduler on matmul
 python benchmarks/gemver_automation.py 4096 passes
 python benchmarks/gemver_automation.py 4096 search
 python benchmarks/gemver_automation.py 4096 smart
@@ -412,6 +596,12 @@ figures.
 - [ ] Not in the diff: `issue_drafts.md`, `CLAUDE.md`, `results/`, `asm/`.
 - [ ] None of the professor's files modified (`git diff upstream/main --stat`: only new files, plus
       the GEMVER lines in `doc/index.md`, `mkdocs.yml` and `README.md`).
+- [ ] `.gitignore`: it currently adds 20 lines to upstream's, some personal (`CLAUDE.md`,
+      `.claude/`, `*hand-off.md`, "files to be removed"). For the PR, keep only `results/`,
+      `asm/` and `demos/roofline_output/` (mention them in the PR text), or revert it to
+      upstream's. Keep the personal lines in `.git/info/exclude` instead.
+- [ ] `src/swiftpack/smart/__init__.py` is in the diff, and `pip install -e .` then
+      `python -c "from swiftpack.smart import SmartScheduler"` works.
 - [ ] `python benchmarks/gemver_numba_bench.py 512 doc/gemver_numba_bench_512.png` works
       headless (his `run_bench.sh` style).
 - [ ] Every number in `gemver.md` is from the 5900X session; the report is about 4,500 words.
@@ -490,6 +680,8 @@ if __name__ == '__main__':
     # Run each single-pass case in its own process: a corrupted heap aborts later runs.
 ```
 
+(The probe uses random inputs. The automation uses `initialize_gemver`, the bench's PolyBench data.)
+
 ## Appendix B: local `CLAUDE.md` for the laptop (gitignored, do not commit)
 
 ```markdown
@@ -504,7 +696,9 @@ if __name__ == '__main__':
 - Do not rewrite the comments of baselines 0-12 unless they are wrong. Bart wrote them.
 - New code comments: short "# - ..." bullets: what changed, why, expected result.
 - Every kernel updates A, x, w in place and must pass the NumPy check (rtol=atol=1e-5).
-  Test odd N (37, 129). Use NUMBA_BOUNDSCHECK=1 for correctness runs.
+  Test odd N (37, 129). Use NUMBA_BOUNDSCHECK=1 for correctness runs: any exception or
+  non-zero exit counts as a failure (inside prange it raises SystemError, not IndexError).
+  Never time with bounds checking on.
 - Baseline 20 (A by columns) changes the data layout: keep it in the bench and the report,
   never in the search space, the scheduler, or the "best manual" row.
 - Final numbers come only from the 5900X (12 cores, AVX2, 32 MB L3 per CCD). Laptop numbers
