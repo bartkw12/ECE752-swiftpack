@@ -52,4 +52,8 @@ C = np.zeros((N, N), dtype=np.float64)
 matmul(A, B, C)
 ```
 
+## Benchmark reports
+
+- GEMVER: [report](doc/benchmarks/gemver.md) and [slides](doc/benchmarks/gemver_slides.pdf)
+
 For details, see [documentation](https://swiftware-lab.github.io/swiftpack/).

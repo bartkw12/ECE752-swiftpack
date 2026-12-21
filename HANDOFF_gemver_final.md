@@ -574,6 +574,23 @@ Also:
   README).
 - Check that every image link renders on GitHub (relative paths from `doc/benchmarks/`).
 
+**Status (Dec 20): done.** `doc/benchmarks/gemver.md` rewritten in the order above.
+
+- Size: about 4,600 words of text, tables and code (`wc -w` gives 5,400, because it counts every
+  `|` of the tables; the old draft was 6,933 by the same count).
+- Every number from a run carries `<!-- 5900X: <mode> -->`, naming the run that refreshes it
+  (`grep -n "<!-- 5900X" doc/benchmarks/gemver.md`). Numbers never measured on the 5900X
+  (the provided-pass table, the search best, the swiftpack eval rows, matmul) are written `TBD`.
+  One claim is marked `check`: the N = 512 vs 4096 ablation (`4096 smart`, `512 smart`).
+- Baseline 20's rows (both N) come from the Dec 1 charts; the other placeholders are the old
+  draft's 5900X numbers. No laptop numbers are in the report.
+- All 13 image and file links resolve from `doc/benchmarks/` and are tracked by git.
+- `README.md` has a "Benchmark reports" block (report and slides).
+- `eval` now also prints the SmartScheduler's rank among the random-search programs and its two
+  nearest knob points (serial `S1+S2, 1 row/step`, and outer-parallel), read from
+  `results/random_search_N<N>_all.csv`. Run `<N> random --budget 1000` first; without that CSV it
+  prints the command instead.
+
 ---
 
 ## Task 6: draft upstream issues (Bart files them)
@@ -632,13 +649,14 @@ python benchmarks/gemver_automation.py 4096 search
 python benchmarks/gemver_automation.py 4096 smart
 python benchmarks/gemver_automation.py 512 smart                    # the N = 512 cache effect (Task 3 status)
 python benchmarks/gemver_automation.py 512 search                   # eval reads the best schedule from it
-python benchmarks/gemver_automation.py 4096 eval                    # needs 4096 md + 4096 search (above)
+python benchmarks/gemver_automation.py 4096 eval                    # needs 4096 md, search and random (above)
 python benchmarks/gemver_automation.py 512 eval
 python benchmarks/gemver_automation.py 512 ir
 ```
 
-Then have Claude Code replace every `<!-- 5900X -->` number from these outputs and regenerate the
-figures.
+Then have Claude Code replace every number marked `<!-- 5900X: <mode> -->` in `gemver.md` from the
+output of that mode, fill every `TBD`, verify the claim marked `check`, and regenerate the figures.
+Remove the markers only after the refresh.
 
 ## Pull request checklist (upstream: `SwiftWare-Lab/swiftpack`, from `gemver-final`)
 
