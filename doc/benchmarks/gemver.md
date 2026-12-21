@@ -410,7 +410,9 @@ Root causes:
    the heap is corrupted: the default scheduler at `N = 129` aborts ("double free or corruption").
 3. **`ddg.py` keys accesses by their text**, so `A[i, j]` and `A[j, i]` are unrelated: it misses
    S1 -> S2 and S3 -> S4, merges nests that reuse `i, j`, and has no WAR edges
-   ([its graph](gemver_images/gemver_ddg_upstream.png)).
+   ([its graph](gemver_images/gemver_ddg_upstream.png)). For the same reason `x[i]` and `x[i - 1]`
+   are unrelated, so `LoopParallelism` accepts a `prange` on a prefix sum (`x[i] += x[i - 1]`),
+   which then gives wrong results.
 4. **There is no fusion pass**, GEMVER's biggest structural gain.
 5. **The scheduler is a fixed list tuned for matmul.**
 6. **`LoopExchange` swaps loop names, not `range(...)` bounds:** wrong when the ranges differ.
