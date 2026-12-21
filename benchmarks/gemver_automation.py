@@ -772,6 +772,35 @@ def best_search_schedule(n):
                                                f"schedule of the N = 512 search; run `{n} search` first")
 
 
+def rank_in_random_search(n, gflops):
+    # - The SmartScheduler's program is not one of the random search's programs (there, "parallel"
+    #   applies to the whole program). Rank its GFLOP/s among them (same session: run
+    #   `gemver_numba_bench.py <N> random --budget 1000` first) and give its two nearest points:
+    #   S1+S2 fused, ij ji ij, fastmath, one panel, 1 row/step, serial or outer-parallel
+    path = os.path.join(RESULTS_DIR, f"random_search_N{n}_all.csv")
+    if not os.path.exists(path):
+        return [f"Random search: {path} not found (run `python benchmarks/gemver_numba_bench.py {n} random "
+                f"--budget 1000` in this session to rank the SmartScheduler among all its programs)."]
+    with open(path, encoding="utf-8") as fh:
+        rows = [r for r in csv.DictReader(fh) if r["correct"] == "PASS"]
+    speeds = sorted((float(r["gflops"]) for r in rows), reverse=True)
+    rank = 1 + sum(g > gflops for g in speeds)
+    lines = [f"Random search ({len(rows)} programs, {path}): the SmartScheduler's {gflops:.2f} GFLOP/s would rank "
+             f"{rank} of {len(rows) + 1}, {100 * gflops / speeds[0]:.0f}% of the best program ({speeds[0]:.2f})."]
+    fused = [r for r in rows if r["fusion"] == "S1+S2" and (r["s1_order"], r["s2_order"], r["s4_order"]) ==
+             ("ij", "ji", "ij") and r["fastmath"] == "True" and r["panel_width"] == str(n)
+             and r["rows_per_step"] in ("1", "")]
+    serial = [r for r in fused if r["parallel"] == "none"]
+    outer = sorted((r for r in fused if r["parallel"] == "outer"), key=lambda r: -int(r["threads"] or 0))
+    for label, pick in (("same loop, serial", serial[:1]), ("same loop, parallel outer (Baseline 12's loop), "
+                                                           "most threads", outer[:1])):
+        if pick:
+            r = pick[0]
+            lines.append(f"  nearest point: {label}" + (f" ({r['threads']} threads)" if r["threads"] else "") +
+                         f": {float(r['gflops']):.2f} GFLOP/s")
+    return lines
+
+
 def passes_over_A(tree):
     # - Same rule as gemver_passes_over_A: a top-level nest that writes A reads and writes it
     #   (2 passes), one that only reads it is 1 pass (unfused 4, S1 + S2 fused 3)
@@ -852,6 +881,7 @@ def report_eval(n, jobs):
     if smart_t:
         notes.append(f"SmartScheduler: {100 * best_manual[1] / smart_t:.0f}% of the best manual speed, "
                      f"{by_name['18_blas'][1] / smart_t:.2f}x 18_blas.")
+        notes += rank_in_random_search(n, flops / smart_t / 1e9)
     if py:
         notes.append(f"Abs speedup vs 0_python_naive ({py[0]:.3f} s, from {py[1]}, written {py[2]}).")
     else:
