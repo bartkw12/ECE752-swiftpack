@@ -225,7 +225,6 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-
 # CSV/PNG output of the benchmark modes (md, search, breakdown, scale)
 results/
 
@@ -234,9 +233,3 @@ asm/
 
 # Output of demos/roofline.py
 demos/roofline_output/
-
-# files to be removed
-benchmarks/gemver_p1_l3.py
-benchmarks/gemver_p2_colmajor.py
-benchmarks/gemver_p4_colwalk.py
-benchmarks/gemver_v2_figures.py
