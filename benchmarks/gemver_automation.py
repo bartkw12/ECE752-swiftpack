@@ -647,12 +647,15 @@ def report_smart(n, jobs):
     sched, tree, log = run_smart(GEMVER_SRC)
     plan_md = plan_log_lines("SmartScheduler on GEMVER", sched, tree)
     print("\n".join(plan_md) + "\n")
-    # - Comparison points: the ablation without fusion, the best provided-pass schedule from
-    #   `search`, and upstream's default scheduler (with @swiftpack's flags)
+    # - Comparison points: the same plan without its prange, the ablation without fusion, the best
+    #   provided-pass schedule from `search`, and upstream's default scheduler (@swiftpack's flags)
+    np_tree, _ = run_plan([(cls, kw) for cls, kw in sched.plan if kw.get("pass_cls") is not LoopParallelism])
     nf_sched, nf_tree, _ = run_smart(GEMVER_SRC, fuse=False)
     par_tree, _ = run_plan([(LoopParallelism, {"loop_var": "i"})])
     default_tree, _ = run_plan(AutoTileAndParallelizeScheduler().schedule(None))
     rows = [("SmartScheduler", tree, (ast.unparse(tree), flags_key(smart_flags(tree)))),
+            ("SmartScheduler, no prange (ablation)", np_tree,
+             (ast.unparse(np_tree), flags_key(smart_flags(np_tree)))),
             ("SmartScheduler, no fusion (ablation)", nf_tree,
              (ast.unparse(nf_tree), flags_key(smart_flags(nf_tree)))),
             ("parallel i (best schedule of `search`)", par_tree, (ast.unparse(par_tree), flags_key(UPSTREAM_FLAGS))),
