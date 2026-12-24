@@ -28,7 +28,7 @@
 # - Outcomes: PASS, WRONG (NumPy check fails), OOB (exception under bounds checking:
 #   IndexError in serial code, SystemError inside a prange), CRASH (killed by a signal),
 #   COMPILE-ERROR (e.g. a prange with step 4), TIMEOUT.
-# - Timings on the laptop are only indicative; report numbers come from the 5900X.
+# - Timings on other machines are only indicative; report numbers come from the 5900X.
 
 import os
 import sys
@@ -112,7 +112,20 @@ def cpu_name():
                     return line.split(":", 1)[1].strip()
     except OSError:
         pass
+    # - Windows: platform.processor() only gives "AMD64 Family 25 ..."; the registry has the name
+    try:
+        import winreg
+        key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
+        return winreg.QueryValueEx(key, "ProcessorNameString")[0].strip()
+    except (ImportError, OSError):
+        pass
     return platform.processor() or platform.machine()
+
+
+def cpu_note():
+    # - Report numbers come from the 5900X; flag runs on any other machine
+    name = cpu_name()
+    return name if "5900X" in name else f"{name} (timings only indicative: report numbers come from the 5900X)"
 
 
 # ---------------------------------------------------------
@@ -413,7 +426,7 @@ def write_outputs(stem, md_text, header, rows):
 
 def banner(title, n):
     print(f"\n{title} (N = {n})")
-    print(f"CPU: {cpu_name()} (laptop timings are only indicative)")
+    print(f"CPU: {cpu_note()}")
     print(f"Correctness: NUMBA_BOUNDSCHECK=1, N = {', '.join(map(str, sorted(set(CHECK_NS) | {n})))}; "
           f"njit flags for upstream passes: {UPSTREAM_FLAGS} (@swiftpack's default)\n")
 
@@ -647,17 +660,21 @@ def report_smart(n, jobs):
     sched, tree, log = run_smart(GEMVER_SRC)
     plan_md = plan_log_lines("SmartScheduler on GEMVER", sched, tree)
     print("\n".join(plan_md) + "\n")
-    # - Comparison points: the same plan without its prange, the ablation without fusion, the best
-    #   provided-pass schedule from `search`, and upstream's default scheduler (@swiftpack's flags)
-    np_tree, _ = run_plan([(cls, kw) for cls, kw in sched.plan if kw.get("pass_cls") is not LoopParallelism])
+    # - Comparison points: the ablation without fusion, the best provided-pass schedule from
+    #   `search`, and upstream's default scheduler (with @swiftpack's flags)
     nf_sched, nf_tree, _ = run_smart(GEMVER_SRC, fuse=False)
+    # - Ablation: the same plan without its prange step (S4 serial), to see what the parallel S4
+    #   costs or gains; expected: the fused loop alone = Baseline 11
+    serial_plan = [(cls, kw) for cls, kw in sched.plan
+                   if not (cls is OnNest and kw.get("pass_cls") is LoopParallelism)]
+    serial_tree, _ = run_plan(serial_plan)
     par_tree, _ = run_plan([(LoopParallelism, {"loop_var": "i"})])
     default_tree, _ = run_plan(AutoTileAndParallelizeScheduler().schedule(None))
     rows = [("SmartScheduler", tree, (ast.unparse(tree), flags_key(smart_flags(tree)))),
-            ("SmartScheduler, no prange (ablation)", np_tree,
-             (ast.unparse(np_tree), flags_key(smart_flags(np_tree)))),
             ("SmartScheduler, no fusion (ablation)", nf_tree,
              (ast.unparse(nf_tree), flags_key(smart_flags(nf_tree)))),
+            ("SmartScheduler, no prange (ablation)", serial_tree,
+             (ast.unparse(serial_tree), flags_key(smart_flags(serial_tree)))),
             ("parallel i (best schedule of `search`)", par_tree, (ast.unparse(par_tree), flags_key(UPSTREAM_FLAGS))),
             ("Default scheduler (upstream)", default_tree,
              (ast.unparse(default_tree), flags_key(UPSTREAM_FLAGS)))]
@@ -686,7 +703,7 @@ def report_smart(n, jobs):
 
 def report_matmul(n, jobs):
     print(f"\nSmartScheduler vs upstream's default scheduler on matmul (N = {n})")
-    print(f"CPU: {cpu_name()} (laptop timings are only indicative)")
+    print(f"CPU: {cpu_note()}")
     if n % 32:
         print(f"Note: N % 32 = {n % 32}: the default scheduler's LoopUnrolling j by 32 has no remainder loop, "
               f"so it is expected to be OOB at N = {n} (and is then not timed).")
@@ -1108,6 +1125,11 @@ if __name__ == "__main__":
         child_main()
         sys.exit(0)
     N_input, modes, jobs = parse_args(sys.argv[1:])
+    if sys.platform == "win32":
+        # - No "python.exe has stopped working" dialog when a child crashes: it would block the
+        #   run until the timeout. Children inherit this error mode. (0x8003 = no error boxes)
+        import ctypes
+        ctypes.windll.kernel32.SetErrorMode(0x8003)
     if not modes:
         print(f"Usage: python {os.path.basename(__file__)} [N] <mode> [--jobs K]\n"
               f"Modes: {', '.join(MODES)}  (default N = {bench.DEFAULT_N})")

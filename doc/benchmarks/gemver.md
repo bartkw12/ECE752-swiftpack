@@ -82,8 +82,8 @@ intensity            = 10 N² / 32 N²    = 0.31 FLOP/byte
 one pass over A      = 134.2 MB / 40.4 GB/s = 3.3 ms
 ```
 
-To keep one core busy, a kernel needs 67.3 / 36.4 = 1.85 FLOPs per byte (the ridge of the roofline below).
-GEMVER has 0.31, six times less. It is memory-bound, and the number of passes sets the limit:
+To keep one core busy, a kernel needs 67.3 / 38.2 = 1.76 FLOPs per byte (the ridge of the roofline below).
+GEMVER has 0.31, more than five times less. It is memory-bound, and the number of passes sets the limit:
 
 | Passes over `A` | Best possible time | Speed limit | Example |
 | :--- | :--- | :--- | :--- |
@@ -119,13 +119,12 @@ The control flow is simple: four loop nests, one after the other, each with one 
 
 ### How the results were measured
 
-Every version updates `A`, `x` and `w` in place and is compared with NumPy (`rtol = atol = 1e-5`) before
-it is timed. A time is the median of at least 9 warm calls on an idle machine. "Warm" means that the
-calls repeat on the same arrays, so a part of `A` can still be in cache when a call starts. The main
-tables come from one session on December 21. Smaller experiments that explain why a version is fast or slow,
-and some of the charts, come from sessions between November 18 and December 1 on the same machine. They are
-marked with † and should only be compared with each other: most serial results vary by up to 10% between
-sessions, and parallel results by 15% or more.
+Every version updates `A`, `x` and `w` in place and is compared with NumPy (`rtol = atol = 1e-5`) before it is
+timed. A time is the median of at least 9 warm calls on an idle machine. "Warm" means that the calls repeat on
+the same arrays, so a part of `A` can still be in cache when a call starts. The main tables come from one
+session on December 21. Some smaller experiments that explain why a version is fast or slow come from sessions
+between November 18 and December 1 on the same machine. They are marked with † and should only be compared with
+each other: most serial results vary by up to 10% between sessions, and parallel results by 15% or more.
 
 ## Code optimization
 
@@ -291,9 +290,9 @@ order and makes the inner loop parallel instead, which starts and stops a parall
 4,096 rows.
 
 Both versions lose to serial Baseline 3: 7.89 and 3.59 against 9.87 GFLOP/s. `4_parallel_rows` does scale, from
-1.5 GFLOP/s on one thread to 8.1 on 24†, but good scaling from a slow start is still slow. More cores also cannot
-help much in principle. All cores together read and write memory at 37.9 GB/s, and one core alone already reaches
-36.4 GB/s†. Parallelism adds arithmetic, and GEMVER is short of memory bandwidth.
+1.5 GFLOP/s on one thread to 7.9 on 24, but good scaling from a slow start is still slow. More cores also cannot
+help much in principle. All cores together read and write memory at 38.6 GB/s, and one core
+alone already reaches 38.2 GB/s. Parallelism adds arithmetic, and GEMVER is short of memory bandwidth.
 
 ### 5- loop tiling (5-9, 15)
 
@@ -418,7 +417,7 @@ With 24 threads it reaches 17.75 GFLOP/s, 1.43x serial Baseline 11. It is the fa
 stored by rows. Twelve cores give only 1.43x because the loop was already limited by memory, and more threads
 can even hurt (Figure 5). The best result is at 6 to 8 threads: 18.8 and 18.5 GFLOP/s (medians of three runs†).
 A single sweep on December 21 even reached 22.5 with 8 threads. Beyond about 10 threads the cores compete for
-the two memory channels. The measured bandwidth falls from 37 GB/s with 2 threads to 23 GB/s with 24†.
+the two memory channels. The measured bandwidth falls from 38.6 GB/s with 2 threads to 26.6 GB/s with 24.
 
 ![Thread sweep](gemver_images/gemver_threads_4096.png)
 
@@ -457,10 +456,10 @@ for j in range(n):
 S4 is treated the same way and keeps four row sums in registers. The number of passes stays at 3, but
 each pass has less to do per element. LLVM unrolls the inner loop by itself, but it does not merge rows.
 Four rows were chosen by measurement: 8 rows need more registers and more memory streams and were slower
-(12.5 against 15.3 GFLOP/s†).
+(13.7 against 16.4 GFLOP/s).
 
 At `N = 4096`, Baseline 17 improves on Baseline 11 only from 12.38 to 13.28 GFLOP/s. At `N = 512`
-it was slower, 18.3 against 35.3 GFLOP/s†. A version that does less work and runs at half the speed needed
+it was slower, 18.4 against 34.2 GFLOP/s. A version that does less work and runs at half the speed needed
 an explanation.
 
 #### 17b: telling the compiler less made it faster
@@ -520,10 +519,10 @@ but separate calls cannot share a pass, so this is a 4-pass version by construct
 faster. This is exactly the argument for a fused BLAS 2.5 routine [1].
 
 Is the speed only a matter of leaving Python? No. The original PolyBench/C code, timed in the same run as
-the Numba versions†, reaches 1.26 GFLOP/s with clang and 1.41 with gcc (`-O3 -march=native`), the same as Numba
-on the same loops (1.45). With `-ffast-math` and `restrict`, gcc reaches 3.83. MSVC does best with 4.42,
+the Numba versions, reaches 1.27 GFLOP/s with clang and 1.41 with gcc (`-O3 -march=native`), the same as Numba
+on the same loops (1.45). With `-ffast-math` and `restrict`, gcc reaches 3.66. MSVC does best with 4.35,
 because it is the only compiler that exchanges the loops of S2 on its own. None of them fuses the stages, and
-Baseline 17b (13.53 in that run) is 3.1x faster than the best C build. The speed comes from the loop
+Baseline 17b (15.00 in that run) is 3.4x faster than the best C build. The speed comes from the loop
 transformations, not from the language.
 
 ### 19- full fusion by column panels (+ micro-kernel)
@@ -557,12 +556,12 @@ The expected gain is large. `A` crosses the memory bus twice instead of three ti
 16.8 to 25.3 GFLOP/s. A panel takes 4096 x 512 x 8 bytes = 16.8 MB, which is half of one L3 cache, so
 sweep 2 should not need DRAM at all.
 
-The result is 11.17 GFLOP/s, far below 17b (16.41). In time, the ideal is 6.6 ms and the measurement is
-15.0 ms. The panel width was then varied to find out why†:
+The result is 11.17 GFLOP/s, far below 17b (16.41). In time, the ideal is 6.6 ms and the measurement is 15.0 ms.
+The panel width was then varied to find out why ([chart](../gemver_search_heatmap_4096.png)):
 
 | Panel width (columns) | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 = no panels |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| GFLOP/s | 6.9 | 9.6 | 10.2 | 10.4 | 10.2 | 12.3 | 12.7 | 15.3 |
+| GFLOP/s | 7.3 | 10.0 | 10.4 | 10.5 | 11.3 | 13.0 | 15.9 | 16.4 |
 
 Wider panels are faster, and the best "panel" is the whole matrix, which is Baseline 17b again. So the fusion
 works, but it costs more than it saves. First, a panel cuts every row into pieces of 4 KB, and the prefetcher
@@ -681,7 +680,7 @@ by the time, and "% of peak" compares it with the measured stream bandwidth of 4
 0.67, OpenBLAS on one thread.
 
 At `N = 512`, `A` takes 2 MB and stays in cache. SIMD and the micro-kernel then matter more, and threads matter
-less, because one call takes less than 0.1 ms ([chart](../gemver_numba_bench_512.png)†). In GFLOP/s:
+less, because one call takes less than 0.1 ms ([chart](../gemver_numba_bench_512.png)). In GFLOP/s:
 20_colmajor_mk 48.8, 17b 42.4, Baseline 11 34.2, Baseline 12 29.8, Baseline 3 29.6, BLAS 13.0, Baseline 1 3.3.
 
 ### Roofline
@@ -692,18 +691,18 @@ this repository (`python demos/run_roofline.py benchmarks/gemver_numba_bench.py 
 
 ![Roofline](../gemver_roofline_4096.png)
 
-Figure 9. Roofline at `N = 4096`†. The slanted lines are the memory limits, the flat lines the compute limits.
+Figure 9. Roofline at `N = 4096`. The slanted lines are the memory limits, the flat lines the compute limits.
 
-All versions are far to the left of the ridge at 1.85 FLOP/byte, so all of them are memory-bound. The
+All versions are far to the left of the ridge at 1.76 FLOP/byte, so all of them are memory-bound. The
 optimizations of this report move a version in two different directions. Loop exchange, `fastmath` and the
-micro-kernel move it up, towards the roof. Fusion moves it to the right, where the roof is higher: 11.4, 15.2 and
-22.7 GFLOP/s for 4, 3 and 2 passes. 17b reaches its 3-pass roof (102%), and `20_colmajor_mk` reaches 94% of the
-2-pass roof. The tool measured 36.4 GB/s for one core, less than the 40.4 GB/s used in the table above, which is
-why its percentages are a little higher.
+micro-kernel move it up, towards the roof. Fusion moves it to the right, where the roof is higher: 11.9, 15.9
+and 23.9 GFLOP/s for 4, 3 and 2 passes on one core. 17b reaches its 3-pass roof (103%), and `20_colmajor_mk`
+reaches 95% of the 2-pass roof. The tool measured 38.2 GB/s for one core, less than the 40.4 GB/s used in the
+table above, which is why its percentages are a little higher.
 
 #### Above the roof
 
-Baseline 12 is drawn at 117% of its roof. DRAM delivers at most 51.2 GB/s, so three passes from DRAM cannot
+Baseline 12 is drawn at 110% of its roof. DRAM delivers at most 51.2 GB/s, so three passes from DRAM cannot
 exceed 21.3 GFLOP/s, and a more realistic estimate is much lower. With 8 threads, the machine reads and
 writes at 30.7 GB/s and only reads at 44.6 GB/s (measured on arrays of 1 GB, far larger than any cache†):
 
@@ -732,13 +731,13 @@ reaches DRAM.
 
 ![Scalability](../gemver_scale.png)
 
-Figure 10. Speed by matrix size, with the caches that can hold `A`†.
+Figure 10. Speed by matrix size, with the caches that can hold `A`.
 
-There are two regimes. While `A` fits in cache, one core runs `20_colmajor_mk` at 38-47 GFLOP/s and 17b at 32-41.
-Threads pay off here, because each core brings its own cache bandwidth: `20_colmajor_par` reaches 132-279 GFLOP/s
+There are two regimes. While `A` fits in cache, one core runs `20_colmajor_mk` at 35-40 GFLOP/s and 17b at 27-46.
+Threads pay off here, because each core brings its own cache bandwidth: `20_colmajor_par` reaches 136-248 GFLOP/s
 between `N = 1024` and `N = 2048`. Only the smallest sizes are an exception, because starting the threads takes
 longer than the work. From `N = 3072` on, `A` comes from DRAM, which all cores share, and the advantage of the
-threads disappears. There, `20_colmajor_mk` is the fastest serial version, 1.1 to 1.6 times faster than 17b, and
+threads disappears. There, `20_colmajor_mk` is the fastest serial version, 1.2 to 1.4 times faster than 17b, and
 from `N = 4096` on it is the fastest of all. The ranking at `N = 4096` is therefore not an accident of one size.
 
 ### Is it optimal?
@@ -780,15 +779,14 @@ race can pass a test by luck:
 | Illegal: parallel outer loop in S2 or S4 with order `ji` (race) | 4,096 | 11% |
 | Legal | 10,752 | 29% |
 
-Many legal points produce the same code. For example, a serial program ignores the number of threads. Only
-700 different programs remain, few enough to time all of them (`4096 random --budget 1000`,
-[chart](../gemver_random_search_4096.png)†). This was done twice, in November and on December 21, with the same
-winners. The best program is the loop of Baseline 12 with 8 threads (19.7 and 22.6 GFLOP/s), and the best serial
-program is the loop of 17b. The search did not find anything better than the hand-written versions. It also shows
-that good programs are rare: in the first run 3 of the 700 came within 5% of the best, in the second only the
-winner itself. A random search that may time 50 programs typically reaches 88% of the best, and one with 200
-programs 96%†. An automatic tool therefore needs either a budget for searching or a scheduler that understands the
-code. The rest of this part builds the second.
+Many legal points produce the same code. For example, a serial program ignores the number of threads. Only 700
+different programs remain, few enough to time all of them (`4096 random --budget 1000`,
+[chart](../gemver_random_search_4096.png)). The best program is the loop of Baseline 12 with 8 threads (22.6
+GFLOP/s), and the best serial program is the loop of 17b. An earlier run in November had the same two winners.
+The search did not find anything better than the hand-written versions. It also shows that good programs are
+rare: no other program came within 5% of the best. A random search that may time 50 programs typically reaches
+80% of the best, and one with 200 programs 93%. An automatic tool therefore needs either a budget for searching
+or a scheduler that understands the code. The rest of this part builds the second.
 
 ### The provided transformations on GEMVER
 
@@ -938,9 +936,9 @@ smart`):
 
 | Plan | Passes | `N = 4096` | `N = 512` |
 | :--- | :--- | :--- | :--- |
-| SmartScheduler: fused, S4 parallel | 3 | 10.6 | 9.4 |
+| SmartScheduler: fused, S4 parallel | 3 | 10.3 | 9.1 |
 | the same plan without the `prange` | 3 | 12.6 | 34.8 |
-| the same rules without fusion: S1 and S4 parallel | 4 | 10.3 | 14.2 |
+| the same rules without fusion: S1 and S4 parallel | 4 | 10.6 | 14.2 |
 | Baseline 11, written by hand | 3 | 12.5 | 35.8 |
 
 The `prange` is legal and the result is correct, but the plan is faster without it. Timed stage by stage, the
@@ -956,7 +954,7 @@ this report, because a new rule has to be measured again, on GEMVER and on other
 
 The third row shows a second limitation: the scheduler decides before `N` is known. When `A` comes from DRAM, the
 extra pass of the unfused plan cancels the gain of its second parallel stage. When `A` fits in cache, the unfused
-plan is 1.5 times faster than the plan of the SmartScheduler.
+plan is 1.6 times faster than the plan of the SmartScheduler.
 
 ## Conclusion
 
