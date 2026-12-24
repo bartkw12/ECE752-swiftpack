@@ -1,7 +1,7 @@
 # GEMVER example
 
 This report optimizes GEMVER, a dense linear-algebra kernel from PolyBench [3], on one multicore CPU.
-It follows the structure of `matmul.md`: the first part optimizes the code by hand, one change at a
+The first part optimizes the code by hand, one change at a
 time, and the second part automates those changes with `swiftpack`.
 
 The main finding is that GEMVER is limited by memory, not by arithmetic, so its run time is close to
@@ -685,8 +685,7 @@ less, because one call takes less than 0.1 ms ([chart](../gemver_numba_bench_512
 
 ### Roofline
 
-The roofline model [4] plots the speed of each version against its FLOPs per byte. The calculation is part of
-this repository (`python demos/run_roofline.py benchmarks/gemver_numba_bench.py --n 4096 --all --remeasure
+The roofline model [4] plots the speed of each version against its FLOPs per byte (`python demos/run_roofline.py benchmarks/gemver_numba_bench.py --n 4096 --all --remeasure
 --l3-mb 32`):
 
 ![Roofline](../gemver_roofline_4096.png)
@@ -782,7 +781,7 @@ race can pass a test by luck:
 Many legal points produce the same code. For example, a serial program ignores the number of threads. Only 700
 different programs remain, few enough to time all of them (`4096 random --budget 1000`,
 [chart](../gemver_random_search_4096.png)). The best program is the loop of Baseline 12 with 8 threads (22.6
-GFLOP/s), and the best serial program is the loop of 17b. An earlier run in November had the same two winners.
+GFLOP/s), and the best serial program is the loop of 17b.
 The search did not find anything better than the hand-written versions. It also shows that good programs are
 rare: no other program came within 5% of the best. A random search that may time 50 programs typically reaches
 80% of the best, and one with 200 programs 93%. An automatic tool therefore needs either a budget for searching
@@ -949,8 +948,7 @@ way.
 
 This is a limitation of rule 3. The rule looks at one nest at a time and asks only whether a `prange` is legal. It
 should also ask whether the other nests that use the same matrix split its rows in the same way. For GEMVER the
-improved rule would leave S4 serial, which is the second row of the table. I did not change the rule for
-this report, because a new rule has to be measured again, on GEMVER and on other kernels.
+improved rule would leave S4 serial, which is the second row of the table. 
 
 The third row shows a second limitation: the scheduler decides before `N` is known. When `A` comes from DRAM, the
 extra pass of the unfused plan cancels the gain of its second parallel stage. When `A` fits in cache, the unfused
